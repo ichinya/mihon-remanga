@@ -576,7 +576,7 @@ abstract class ReManga :
         if (!response.isSuccessful) {
             val code = response.code
             response.close()
-            if (code == 404) throw IOException("Главы пока нет в пуле ExManga — зайдите позже")
+            if (code == 404) throw ExMangaChapterMissingException()
             throw IOException("ExManga не вернула список страниц главы (HTTP $code).")
         }
         val links = response.use { it.parseAs<ExWrapperDto<List<List<ExPageDto>>>>() }

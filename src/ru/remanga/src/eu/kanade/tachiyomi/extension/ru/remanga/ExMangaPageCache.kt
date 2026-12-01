@@ -75,8 +75,11 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
                     fetch(link).use { writePage(it, zip, index, buffer) }
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
+                    val failure = e as? PageFailure
+                    // The first file is a banner. A missing second file means the chapter is unavailable.
+                    if (index == 1 && failure?.httpCode == 404) throw ExMangaChapterMissingException(failure)
                     val page = "Страница ${index + 1} из ${links.size} (${link.pathSegments.last()})"
-                    val reason = (e as? PageFailure)?.message ?: "не удалось загрузить или сохранить файл (${e.javaClass.simpleName})"
+                    val reason = failure?.message ?: "не удалось загрузить или сохранить файл (${e.javaClass.simpleName})"
                     throw IOException("ExManga: $page — $reason", e)
                 }
             }
@@ -84,7 +87,7 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
     }
 
     private suspend fun writePage(response: Response, zip: ZipOutputStream, index: Int, buffer: ByteArray) {
-        if (response.code != 200) throw PageFailure("HTTP ${response.code}")
+        if (response.code != 200) throw PageFailure("HTTP ${response.code}", response.code)
         val body = response.body
         val source = body.source()
         val mediaType = when {
@@ -131,7 +134,7 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
         }
     }
 
-    private class PageFailure(message: String) : IOException(message)
+    private class PageFailure(message: String, val httpCode: Int? = null) : IOException(message)
 
     private fun trim(current: File) {
         val oldest = System.currentTimeMillis() - 1.days.inWholeMilliseconds
@@ -149,3 +152,5 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
         const val MAX_BYTES = 256L * 1024 * 1024
     }
 }
+
+internal class ExMangaChapterMissingException(cause: Throwable? = null) : IOException("Глава пока не найдена в ExManga", cause)
