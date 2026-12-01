@@ -250,7 +250,6 @@ class ExChapterDto(
 
 @Serializable
 class ExPageDto(
-    val height: Int = 0,
     val link: String,
 )
 

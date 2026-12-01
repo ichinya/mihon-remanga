@@ -19,8 +19,8 @@ import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.network.post
-import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.utils.applicationContext
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
@@ -46,7 +47,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
-import kotlin.time.Duration.Companion.seconds
 
 @Source
 abstract class ReManga :
@@ -74,6 +74,9 @@ abstract class ReManga :
     private val showFreeDate get() = preferences.getBoolean(SHOW_FREE_DATE_PREF, true)
 
     private val useExManga get() = preferences.getBoolean(EX_PAID_PREF, true)
+
+    private val exPageCache by lazy { ExMangaPageCache(applicationContext.cacheDir.resolve("remanga-ex-pages")) }
+    private val exChapterLoader by lazy { ExMangaChapterLoader(exPageCache::isAvailable) }
 
     private val exMangaDomain: String
         get() = preferences.getString(EX_DOMAIN_PREF, DEFAULT_EX_DOMAIN)?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
@@ -222,7 +225,8 @@ abstract class ReManga :
         }
     }
 
-    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(3, 1.seconds)
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = limitSourceRequests { exMangaDomain.toHttpUrl().host }
+        .apply { interceptors().add(0, exPageCache) }
         .addGlobalSignR46TrustAnchor()
         .addInterceptor(DiagnosticsInterceptor)
         .addNetworkInterceptor(RequestTrace.networkInterceptor)
@@ -559,6 +563,15 @@ abstract class ReManga :
 
     private suspend fun fetchExPages(exId: String, chapterName: String): List<Page> {
         val url = "$exMangaDomain/chapter".toHttpUrl().newBuilder().addQueryParameter("id", exId).build()
+        val pages = exChapterLoader.load(url, { preferences.getString(EX_TOKEN_PREF, null) }) {
+            downloadExPages(url, chapterName)
+        }
+        return pages.mapIndexed { index, link ->
+            Page(index, url = "/chapter?id=$exId", imageUrl = link.toString())
+        }
+    }
+
+    private suspend fun downloadExPages(url: HttpUrl, chapterName: String): List<HttpUrl> {
         val response = requestExChapter(url, chapterName)
         if (!response.isSuccessful) {
             val code = response.code
@@ -569,19 +582,19 @@ abstract class ReManga :
         val links = response.use { it.parseAs<ExWrapperDto<List<List<ExPageDto>>>>() }
             .data
             .flatten()
-            .filter { it.height > 10 }
             .map { page ->
-                url.resolve(page.link) ?: throw IOException("ExManga вернула некорректный адрес изображения.")
+                page.link.takeIf { it.isNotBlank() }?.let(url::resolve)
+                    ?: throw IOException("ExManga вернула некорректный адрес изображения.")
             }
+        if (links.isEmpty()) throw IOException("ExManga вернула пустой список страниц главы.")
         if (links.size == EX_UPDATE_NOTICE_FILES.size &&
             links.map { it.pathSegments.last().lowercase() }.toSet() == EX_UPDATE_NOTICE_FILES
         ) {
             Diagnostics.error("GET /chapter → HTTP ${response.code}, получено уведомление об обновлении клиента.", "exmanga", chapter = chapterName)
             throw IOException("ExManga сообщает, что расширение устарело. Сервис вернул уведомление вместо страниц главы.")
         }
-        return links.mapIndexed { index, link ->
-            // The fragment selects imageRequest's ExManga headers without changing the signed query.
-            Page(index, imageUrl = link.newBuilder().fragment("ex").build().toString())
+        return exPageCache.preload(links, preferences.getString(EX_TOKEN_PREF, null).orEmpty()) { link ->
+            client.newCall(exImageRequest(link)).await()
         }
     }
 
@@ -782,16 +795,39 @@ abstract class ReManga :
 
     override fun imageRequest(page: Page): Request {
         val imageUrl = page.imageUrl ?: return super.imageRequest(page)
-        if (imageUrl.endsWith("#ex")) {
-            val url = imageUrl.removeSuffix("#ex").toHttpUrl()
-            val api = exMangaDomain.toHttpUrl()
-            val request = Request.Builder().url(url).headers(exHeaders("image/webp,image/apng,image/*,*/*;q=0.8"))
-            if (url.scheme != api.scheme || url.host != api.host || url.port != api.port) {
-                request.removeHeader("Authorization")
-            }
-            return request.build()
+        val url = imageUrl.toHttpUrlOrNull() ?: return super.imageRequest(page)
+        val fragment = url.fragment ?: return super.imageRequest(page)
+        if (fragment != "ex" && !fragment.startsWith("ex-cache/")) return super.imageRequest(page)
+        if (exPageCache.isAvailable(url)) return Request.Builder().url(url).build()
+
+        // Mihon can restore an older page list without calling getPageList again.
+        val id = exMangaDomain.toHttpUrl().resolve(page.url)?.queryParameter("id")
+            ?: url.pathSegments.takeIf { it.size == 4 && it.first() == "storage" }?.get(2)?.toLongOrNull()?.toString()
+        if (id == null) {
+            // The shared banner in legacy lists has no chapter ID of its own.
+            return exImageRequest(url)
         }
-        return super.imageRequest(page)
+        return restoreExImage(id, url, page.index)
+    }
+
+    private fun restoreExImage(id: String, oldUrl: HttpUrl, index: Int): Request {
+        // Mihon's imageRequest hook is synchronous, including for previously saved page lists.
+        val pages = runBlocking(Dispatchers.IO) { fetchExPages(id, Diagnostics.ctxChapter.orEmpty()) }
+        fun samePath(p: Page) = p.imageUrl?.toHttpUrlOrNull()?.let {
+            it.scheme == oldUrl.scheme && it.host == oldUrl.host && it.port == oldUrl.port && it.encodedPath == oldUrl.encodedPath
+        } == true
+        val match = pages.getOrNull(index)?.takeIf(::samePath) ?: pages.firstOrNull(::samePath)
+            ?: throw IOException("Список страниц ExManga изменился. Очистите кэш глав в Mihon и откройте главу заново.")
+        return Request.Builder().url(checkNotNull(match.imageUrl)).build()
+    }
+
+    private fun exImageRequest(url: HttpUrl): Request {
+        val api = exMangaDomain.toHttpUrl()
+        val request = Request.Builder().url(url.newBuilder().fragment(null).build()).headers(exHeaders("image/webp,image/apng,image/*,*/*;q=0.8"))
+        if (url.scheme != api.scheme || url.host != api.host || url.port != api.port) {
+            request.removeHeader("Authorization")
+        }
+        return request.build()
     }
 }
 

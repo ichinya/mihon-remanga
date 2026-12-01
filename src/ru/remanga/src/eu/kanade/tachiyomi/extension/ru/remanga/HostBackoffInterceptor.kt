@@ -1,11 +1,16 @@
 package eu.kanade.tachiyomi.extension.ru.remanga
 
+import keiyoushi.network.rateLimit
 import okhttp3.Call
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.seconds
+
+internal fun OkHttpClient.Builder.limitSourceRequests(exMangaHost: () -> String): OkHttpClient.Builder = rateLimit(1, 1.seconds) { it.host == exMangaHost() }.rateLimit(3, 1.seconds)
 
 internal class HostBackoffInterceptor : Interceptor {
     private val hosts = mutableMapOf<String, HostBackoff>()
@@ -33,7 +38,7 @@ internal class HostBackoffInterceptor : Interceptor {
 
     private class HostBackoff {
         private var generation = 0L
-        private var failures = 0
+        private var delaySeconds = 0L
         private var retryAt = 0L
         private var probeInFlight = false
 
@@ -41,7 +46,7 @@ internal class HostBackoffInterceptor : Interceptor {
             while (true) {
                 if (call.isCanceled()) throw IOException("Canceled")
                 val waitMillis = synchronized(this) {
-                    if (failures == 0) return generation
+                    if (delaySeconds == 0L) return generation
                     if (probeInFlight) return@synchronized CANCEL_CHECK_MILLIS
 
                     val remaining = retryAt - System.nanoTime()
@@ -67,10 +72,10 @@ internal class HostBackoffInterceptor : Interceptor {
             when (failed) {
                 true -> {
                     generation++
-                    failures = (failures + 1).coerceAtMost(RETRY_DELAYS_SECONDS.size)
-                    retryAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(RETRY_DELAYS_SECONDS[failures - 1])
+                    delaySeconds = nextRetryDelaySeconds(delaySeconds)
+                    retryAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(delaySeconds)
                 }
-                false -> failures = 0
+                false -> delaySeconds = 0L
                 null -> Unit
             }
         }
@@ -78,6 +83,11 @@ internal class HostBackoffInterceptor : Interceptor {
 
     private companion object {
         const val CANCEL_CHECK_MILLIS = 100L
-        val RETRY_DELAYS_SECONDS = longArrayOf(1, 5, 10, 20, 40, 60)
     }
+}
+
+internal fun nextRetryDelaySeconds(previous: Long): Long = when (previous) {
+    0L -> 1L
+    1L -> 5L
+    else -> (previous * 2).coerceAtMost(60L)
 }
