@@ -53,6 +53,7 @@ internal object Diagnostics {
     private const val UPLOAD_MAX_FILES = 8
     private const val UPLOAD_MAX_FILE_BYTES = 512 * 1024
     private const val MAX_MSG_LEN = 4000
+    private val signedUrlParameter = Regex("""([?&]sign=)[^&#\s]+""", RegexOption.IGNORE_CASE)
     private const val EXPORT_MAX_CHARS = 300_000
     private const val UPLOAD_THROTTLE_MS = 5 * 60_000L
     private const val KEEP_DAYS = 7L
@@ -122,7 +123,8 @@ internal object Diagnostics {
             put("manga", (manga ?: ctxManga ?: "").take(150))
             put("chapter", (chapter ?: ctxChapter ?: "").take(150))
             put("ver", version)
-            put("msg", msg.take(MAX_MSG_LEN - versionLine.length) + versionLine)
+            val safeMessage = signedUrlParameter.replace(msg) { "${it.groupValues[1]}<redacted>" }
+            put("msg", safeMessage.take(MAX_MSG_LEN - versionLine.length) + versionLine)
         }
         synchronized(lock) {
             runCatching { appendEntry(entry) }

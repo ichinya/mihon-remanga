@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Remanga"
-    versionCode = 178
+    versionCode = 179
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 

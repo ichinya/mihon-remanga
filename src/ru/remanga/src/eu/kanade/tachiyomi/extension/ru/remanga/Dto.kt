@@ -162,35 +162,29 @@ class ChapterItemDto(
     private val chapter: String? = null,
     private val name: String? = null,
     private val publishers: List<PublisherDto> = emptyList(),
-    @SerialName("is_paid") private val isPaid: Boolean = false,
+    @SerialName("is_paid") private val isPaid: Boolean? = null,
     @SerialName("is_bought") private val isBought: Boolean = false,
     @SerialName("upload_date") private val uploadDate: String? = null,
     @SerialName("pub_date") private val pubDate: String? = null,
 ) {
     val isLocked: Boolean
-        get() = isPaid && !isBought
+        get() = isPaid == true && !isBought
 
     internal val rawUploadDate: String?
         get() = uploadDate
 
     fun toSChapter(
-        dir: String,
         titleId: Long,
-        baseUrl: String,
         showFreeDate: Boolean,
         branchPublisher: String?,
-        exDomain: String?,
         exChapters: List<ExChapterDto>,
-        exPlaceholders: Set<String>,
     ): SChapter = SChapter.create().apply {
-        // A paid chapter with the same chapter on ExManga is readable there; a paid chapter
-        // without one stays locked (remanga only, requires purchase). A matched chapter whose
-        // pool content is still a placeholder is marked ⏳ — it may load later.
-        val exMatch = exDomain?.let {
+        // Some chapter lists omit is_paid. Preserve the existing source choice in that case.
+        val exMatch = if (isPaid == false || isBought) {
+            null
+        } else {
             exChapters.firstOrNull { ex -> ex.id == id || (ex.tome == tome && ex.chapter == chapter) }
         }
-        val matchedViaEx = exMatch != null
-        val readableViaEx = matchedViaEx && exMatch.id.toString() !in exPlaceholders
 
         val chapterTitle = buildString {
             if (tome != null) {
@@ -202,15 +196,15 @@ class ChapterItemDto(
                 formatFreeDate(pubDate)?.let { append(" (free ").append(it).append(")") }
             }
         }
-        name = if (isLocked && !matchedViaEx) "$NO_EX_ICON$chapterTitle" else chapterTitle
+        name = if (isLocked && exMatch == null) "$NO_EX_ICON$chapterTitle" else chapterTitle
         chapter_number = chapter?.toFloatOrNull() ?: 0f
-        scanlator = if (matchedViaEx) {
+        scanlator = if (exMatch != null) {
             "exmanga"
         } else {
             publishers.firstOrNull()?.name ?: branchPublisher
         }
-        url = if (matchedViaEx) {
-            "/chapter?id=${exMatch!!.id}"
+        url = if (exMatch != null) {
+            "/chapter?id=${exMatch.id}"
         } else {
             // Old-extension url format /manga/{titleId}ch{chapterId} — keeps pre-migration
             // downloads matched to the chapter list. Numeric id resolves in v2 chapter detail.
@@ -220,7 +214,7 @@ class ChapterItemDto(
     }
 }
 
-// ExManga (api.exmanga.org) mirrors the paid chapters of remanga titles; it keys history by the
+// ExManga mirrors the paid chapters of remanga titles; it keys history by the
 // remanga title's numeric id and reuses remanga chapter ids (matching falls back to volume+number).
 // Some chapters require an ExManga account: POST /auth/login {email,password} -> token.
 @Serializable

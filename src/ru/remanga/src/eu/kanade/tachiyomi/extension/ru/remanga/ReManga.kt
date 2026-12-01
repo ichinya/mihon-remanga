@@ -7,6 +7,7 @@ import androidx.preference.EditTextPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.extension.BuildConfig
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
@@ -16,7 +17,6 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
-import keiyoushi.network.DEFAULT_CACHE_CONTROL
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.network.rateLimit
@@ -37,6 +37,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -52,7 +53,21 @@ abstract class ReManga :
     KeiSource(),
     ConfigurableSource {
 
-    private val preferences by getPreferencesLazy()
+    private val storedPreferences by getPreferencesLazy()
+    private val preferences by lazy {
+        storedPreferences.apply {
+            if (!getBoolean(EX_API_MIGRATED_PREF, false)) {
+                val saved = getString(EX_DOMAIN_PREF, null)?.trim()?.trimEnd('/')
+                edit().apply {
+                    if (saved.isNullOrEmpty() || saved == LEGACY_EX_DOMAIN) {
+                        putString(EX_DOMAIN_PREF, DEFAULT_EX_DOMAIN)
+                        remove(EX_TOKEN_PREF)
+                    }
+                    putBoolean(EX_API_MIGRATED_PREF, true)
+                }.apply()
+            }
+        }
+    }
 
     private val showLocked get() = preferences.getBoolean(SHOW_LOCKED_PREF, true)
 
@@ -61,13 +76,12 @@ abstract class ReManga :
     private val useExManga get() = preferences.getBoolean(EX_PAID_PREF, true)
 
     private val exMangaDomain: String
-        get() = preferences.getString(EX_DOMAIN_PREF, DEFAULT_EX_DOMAIN)?.trim()?.trimEnd('/')
+        get() = preferences.getString(EX_DOMAIN_PREF, DEFAULT_EX_DOMAIN)?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_EX_DOMAIN
 
-    // The magic plain UA is what the ExManga backend expects; the app's browser UA gets rejected.
-    private fun exHeaders(): okhttp3.Headers = okhttp3.Headers.Builder()
-        .set("User-Agent", "Tachiyomi")
-        .set("Accept", "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+    private fun exHeaders(accept: String = "application/json"): okhttp3.Headers = okhttp3.Headers.Builder()
+        .set("User-Agent", "Remanga/${BuildConfig.EXT_VERSION}")
+        .set("Accept", accept)
         .set("Referer", "$baseUrl/")
         .apply {
             preferences.getString(EX_TOKEN_PREF, null)?.takeIf { it.isNotBlank() }?.let {
@@ -249,9 +263,15 @@ abstract class ReManga :
 
         EditTextPreference(screen.context).apply {
             key = EX_DOMAIN_PREF
-            title = "API-домен ExManga"
+            title = "Адрес API ExManga"
             summary = "По умолчанию $DEFAULT_EX_DOMAIN"
             setDefaultValue(DEFAULT_EX_DOMAIN)
+            setOnPreferenceChangeListener { _, newValue ->
+                val url = (newValue as? String)?.trim()?.trimEnd('/') ?: return@setOnPreferenceChangeListener false
+                if (url.isNotEmpty() && url.toHttpUrlOrNull()?.isHttps != true) return@setOnPreferenceChangeListener false
+                if (url.ifEmpty { DEFAULT_EX_DOMAIN } != exMangaDomain) preferences.edit().remove(EX_TOKEN_PREF).apply()
+                true
+            }
         }.also(screen::addPreference)
 
         EditTextPreference(screen.context).apply {
@@ -462,7 +482,7 @@ abstract class ReManga :
         val updatedManga = if (fetchDetails) title.toSManga(manga, baseUrl) else manga
         Diagnostics.ctxManga = updatedManga.title
         Diagnostics.ctxChapter = null
-        val updatedChapters = if (fetchChapters) fetchChapters(title, dir) else chapters
+        val updatedChapters = if (fetchChapters) fetchChapters(title) else chapters
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
@@ -501,7 +521,10 @@ abstract class ReManga :
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         Diagnostics.ctxChapter = chapter.name
         preferences.edit().putInt(STAT_CHAPTERS_PREF, preferences.getInt(STAT_CHAPTERS_PREF, 0) + 1).apply()
-        if (chapter.scanlator == "exmanga") return fetchExPages(chapter)
+        if (chapter.scanlator == "exmanga") {
+            val exId = "$exMangaDomain${chapter.url}".toHttpUrlOrNull()?.queryParameter("id")
+            if (exId != null) return fetchExPages(exId, chapter.name)
+        }
         // url formats: "/manga/{titleId}ch{chapterId}" (ours + old extension) or "/titles/{dir}?chapter={id}"
         val chapterId = if ("?" in chapter.url) {
             "$baseUrl${chapter.url}".toHttpUrlOrNull()?.queryParameter("chapter")
@@ -512,8 +535,9 @@ abstract class ReManga :
         if (!response.isSuccessful) {
             val code = response.code
             response.close()
-            if (code == 401 || code == 403) {
-                throw Exception("Глава платная (покупка на remanga) или требует входа на сайт; главы с ExManga читаются через ExManga")
+            when (code) {
+                401 -> throw IOException("ReManga требует входа (HTTP 401). Откройте WebView и войдите в аккаунт ReManga.")
+                403 -> throw IOException("ReManga отклонила запрос страниц (HTTP 403). Проверьте доступ к главе на сайте ReManga.")
             }
             return emptyList()
         }
@@ -533,51 +557,39 @@ abstract class ReManga :
         return pages
     }
 
-    private suspend fun fetchExPages(chapter: SChapter): List<Page> {
-        val exId = "$exMangaDomain${chapter.url}".toHttpUrlOrNull()?.queryParameter("id")
-            ?: return emptyList()
+    private suspend fun fetchExPages(exId: String, chapterName: String): List<Page> {
         val url = "$exMangaDomain/chapter".toHttpUrl().newBuilder().addQueryParameter("id", exId).build()
-        val response = requestExChapter(url, chapter.name)
+        val response = requestExChapter(url, chapterName)
         if (!response.isSuccessful) {
             val code = response.code
             response.close()
-            when (code) {
-                404 -> throw Exception("Главы пока нет в пуле ExManga — зайдите позже")
-            }
-            return emptyList()
+            if (code == 404) throw IOException("Главы пока нет в пуле ExManga — зайдите позже")
+            throw IOException("ExManga не вернула список страниц главы (HTTP $code).")
         }
-        return response.use { it.parseAs<ExWrapperDto<List<List<ExPageDto>>>>() }
+        val links = response.use { it.parseAs<ExWrapperDto<List<List<ExPageDto>>>>() }
             .data
             .flatten()
             .filter { it.height > 10 }
-            .mapIndexed { index, page ->
-                val link = if (page.link.startsWith("http")) page.link else "$exMangaDomain/${page.link.trimStart('/')}"
-                // "#ex" marks ExManga images for imageRequest(); fragments are never sent to servers.
-                Page(index, imageUrl = "$link#ex")
+            .map { page ->
+                url.resolve(page.link) ?: throw IOException("ExManga вернула некорректный адрес изображения.")
             }
-            .also { pages ->
-                // ExManga returns named placeholder images when the chapter's content isn't in the
-                // community pool yet — remember the chapter so the list can mark it, and fail with
-                // a readable message instead of a 404 storm. The mark clears once real pages arrive.
-                val isPlaceholder = pages.isNotEmpty() &&
-                    pages.all { it.imageUrl?.contains("/tachiyomi", ignoreCase = true) == true }
-                val stored = placeholderIds()
-                if (isPlaceholder) {
-                    if (stored.add(exId)) {
-                        preferences.edit().putStringSet(EX_PLACEHOLDER_PREF, stored).apply()
-                    }
-                    throw Exception("Содержимое главы пока не загружено в пул ExManga — зайдите позже")
-                }
-                if (stored.remove(exId)) {
-                    preferences.edit().putStringSet(EX_PLACEHOLDER_PREF, stored).apply()
-                }
-            }
+        if (links.size == EX_UPDATE_NOTICE_FILES.size &&
+            links.map { it.pathSegments.last().lowercase() }.toSet() == EX_UPDATE_NOTICE_FILES
+        ) {
+            Diagnostics.error("GET /chapter → HTTP ${response.code}, получено уведомление об обновлении клиента.", "exmanga", chapter = chapterName)
+            throw IOException("ExManga сообщает, что расширение устарело. Сервис вернул уведомление вместо страниц главы.")
+        }
+        return links.mapIndexed { index, link ->
+            // The fragment selects imageRequest's ExManga headers without changing the signed query.
+            Page(index, imageUrl = link.newBuilder().fragment("ex").build().toString())
+        }
     }
 
     private suspend fun requestExChapter(url: HttpUrl, chapter: String): Response {
         val manga = Diagnostics.ctxManga.orEmpty()
         fun request(step: ExChapterAuthRequest, trace: RequestTrace? = null) = Request.Builder().url(url).headers(exHeaders())
-            .cacheControl(DEFAULT_CACHE_CONTROL)
+            // Each chapter response contains image URLs with a server-issued expiry.
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .tag(ExChapterAuthRequest::class.java, step)
             .tag(RequestTrace::class.java, trace)
             .build()
@@ -648,8 +660,6 @@ abstract class ReManga :
         }
     }
 
-    private fun placeholderIds(): MutableSet<String> = preferences.getStringSet(EX_PLACEHOLDER_PREF, emptySet())?.toMutableSet() ?: mutableSetOf()
-
     private suspend fun fetchCatalogList(page: Int, params: HttpUrl.Builder.() -> Unit): MangasPage {
         val dto = client.get(
             "$API_URL/v2/search/catalog/".toHttpUrl().newBuilder()
@@ -676,7 +686,7 @@ abstract class ReManga :
             .build(),
     ).parseAs<SearchDto>()
 
-    private suspend fun fetchChapters(title: TitleContentDto, dir: String): List<SChapter> {
+    private suspend fun fetchChapters(title: TitleContentDto): List<SChapter> {
         val exDomain = if (useExManga && title.id != 0L) exMangaDomain else null
         val exChapters = if (exDomain != null) {
             // The history endpoint requires an ExManga account; log in with the stored
@@ -713,14 +723,10 @@ abstract class ReManga :
                 chapters += items.mapNotNull { item ->
                     if (item.isLocked && !showLocked) return@mapNotNull null
                     item.toSChapter(
-                        dir,
                         title.id,
-                        baseUrl,
                         showFreeDate,
                         branch.publisherName(),
-                        exDomain,
                         exChapters,
-                        placeholderIds(),
                     )
                 }
                 if (!dto.hasNextPage()) break
@@ -762,12 +768,14 @@ abstract class ReManga :
         const val AUTO_UPLOAD_PREF = "auto_upload_logs"
         const val EX_PAID_PREF = "read_paid_via_exmanga"
         const val EX_DOMAIN_PREF = "exmanga_domain"
-        const val DEFAULT_EX_DOMAIN = "https://api.exmanga.org"
+        const val LEGACY_EX_DOMAIN = "https://api.exmanga.org"
+        const val DEFAULT_EX_DOMAIN = "https://exmanga.org/api"
+        const val EX_API_MIGRATED_PREF = "exmanga_api_path_migrated"
         const val EX_EMAIL_PREF = "exmanga_email"
         const val EX_PASSWORD_PREF = "exmanga_password"
         const val EX_TOKEN_PREF = "exmanga_token"
         const val EX_NAME_PREF = "exmanga_name"
-        const val EX_PLACEHOLDER_PREF = "exmanga_placeholders"
+        val EX_UPDATE_NOTICE_FILES = setOf("tachiyomi1.jpg", "tachiyomi2.jpg")
         const val STAT_MANGA_PREF = "stat_manga_dirs"
         const val STAT_CHAPTERS_PREF = "stat_chapter_lists"
     }
@@ -775,9 +783,13 @@ abstract class ReManga :
     override fun imageRequest(page: Page): Request {
         val imageUrl = page.imageUrl ?: return super.imageRequest(page)
         if (imageUrl.endsWith("#ex")) {
-            // ExManga pages: the magic plain UA is what their server expects.
-            val url = imageUrl.removeSuffix("#ex")
-            return Request.Builder().url(url).headers(exHeaders()).build()
+            val url = imageUrl.removeSuffix("#ex").toHttpUrl()
+            val api = exMangaDomain.toHttpUrl()
+            val request = Request.Builder().url(url).headers(exHeaders("image/webp,image/apng,image/*,*/*;q=0.8"))
+            if (url.scheme != api.scheme || url.host != api.host || url.port != api.port) {
+                request.removeHeader("Authorization")
+            }
+            return request.build()
         }
         return super.imageRequest(page)
     }
