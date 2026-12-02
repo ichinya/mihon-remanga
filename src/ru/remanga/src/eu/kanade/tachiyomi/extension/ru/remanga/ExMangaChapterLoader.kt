@@ -38,7 +38,7 @@ internal class ExMangaChapterLoader(
                 throw e
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                val delay = nextRetryDelaySeconds((previous as? Failed)?.delaySeconds ?: 0L)
+                val delay = if (e is ExMangaChapterMissingException) 60L else nextRetryDelaySeconds((previous as? Failed)?.delaySeconds ?: 0L)
                 recent.put(key, Failed(e, delay, nowMillis() + delay * 1000))
                 throw e
             }

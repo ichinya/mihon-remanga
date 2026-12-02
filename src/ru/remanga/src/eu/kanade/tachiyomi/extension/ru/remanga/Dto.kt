@@ -15,6 +15,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -62,14 +64,16 @@ class CatalogItemDto(
     fun toSManga(baseUrl: String): SManga = SManga.create().apply {
         url = dir
         title = mainName ?: secondaryName ?: dir
-        thumbnail_url = cover?.high?.takeIf { it.isNotEmpty() }?.let { "$baseUrl$it" }
+        thumbnail_url = cover?.url(baseUrl)?.toString()
     }
 }
 
 @Serializable
 class CoverDto(
     val high: String? = null,
-)
+) {
+    fun url(baseUrl: String): HttpUrl? = high?.takeIf { it.isNotBlank() }?.let { baseUrl.toHttpUrl().resolve(it) }
+}
 
 // v2 title details are a flat object resolved by DIR (numeric ids are not accepted).
 @Serializable
@@ -91,9 +95,11 @@ class TitleContentDto(
     internal val hasData: Boolean
         get() = mainName != null || branches.isNotEmpty()
 
+    internal fun coverUrl(baseUrl: String): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
+
     fun toSManga(manga: SManga, baseUrl: String): SManga = manga.apply {
         title = mainName ?: secondaryName ?: this.title
-        thumbnail_url = (cover ?: img)?.high?.takeIf { it.isNotEmpty() }?.let { "$baseUrl$it" } ?: thumbnail_url
+        thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
         description = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).text() }
         genre = (genres.mapNotNull { it.name } + categories.mapNotNull { it.name })
             .distinct()

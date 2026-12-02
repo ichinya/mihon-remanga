@@ -9,12 +9,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.FormBody
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -306,7 +308,7 @@ internal object Diagnostics {
             else -> ctxSource
         }
         val msg = buildString {
-            append(request.method).append(' ').append(request.url)
+            append(request.method).append(' ').append(request.url.forDiagnostics())
             runCatching {
                 InetAddress.getAllByName(request.url.host).joinToString { it.hostAddress ?: "?" }
             }.getOrNull()?.let { append("\nDNS: ").append(it) }
@@ -322,7 +324,8 @@ internal object Diagnostics {
                 cause = cause.cause
             }
         }
-        error(msg, source)
+        val chapter = request.tag(ExLogChapter::class.java)
+        error(msg, if (chapter == null) source else "exmanga", chapter?.dir, chapter?.name)
     }
 
     private fun showToast() {
@@ -380,6 +383,19 @@ internal object Diagnostics {
 }
 
 internal enum class ExChapterAuthRequest { INITIAL, RECOVERY }
+internal class ExLogChapter(val dir: String, val name: String)
+internal object TitleLookup
+
+private fun HttpUrl.forDiagnostics(): HttpUrl {
+    val clean = newBuilder().username("").password("").fragment(null).query(null)
+    for (index in 0 until querySize) {
+        val name = queryParameterName(index)
+        val value = queryParameterValue(index)
+        val numeric = name in setOf("id", "branch_id", "page", "count", "expires") && value?.toLongOrNull() != null
+        clean.addQueryParameter(name, if (numeric) value else "<redacted>")
+    }
+    return clean.build()
+}
 
 /**
  * Outermost source interceptor: records the outcome the user actually sees, after the
@@ -396,13 +412,14 @@ internal object DiagnosticsInterceptor : Interceptor {
         val response = try {
             chain.proceed(request.newBuilder().tag(RequestTrace::class.java, trace).build())
         } catch (e: IOException) {
-            if (!recovery && !trace.isCanceled(e)) Diagnostics.failure(request, error = e, note = trace.describe(e))
+            if (!recovery && e !is RetryLaterException && !trace.isCanceled(e)) Diagnostics.failure(request, error = e, note = trace.describe(e))
             throw e
         }
 
         if (response.code == 401 && (authRequest == ExChapterAuthRequest.INITIAL || isExHistory(request))) return response
+        if (response.code == 404 && request.tag(TitleLookup::class.java) != null) return response
         when {
-            response.code >= 400 -> if (!recovery) Diagnostics.failure(request, note = "HTTP ${response.code}")
+            response.code >= 400 -> if (!recovery) Diagnostics.failure(response.request, note = response.failureSummary())
             request.url.host.contains("remanga") &&
                 !recovery && response.headers["Content-Type"].orEmpty().contains("text/html") ->
                 Diagnostics.failure(
@@ -425,4 +442,25 @@ internal object DiagnosticsInterceptor : Interceptor {
     // A 401 from the ExManga history endpoint is expected when the reader has no account —
     // the chapter list still loads with locked chapters, so it is not worth reporting.
     private fun isExHistory(request: Request): Boolean = request.url.host.contains("exmanga") && request.url.encodedPath.contains("/manga/history")
+}
+
+internal fun Response.failureSummary(): String = buildString {
+    append("HTTP ").append(code)
+    if (!request.url.isRemangaApi || (code !in listOf(403, 429) && code !in 500..599)) return@buildString
+    val type = body.contentType()
+    append("; Content-Type=").append(type?.let { "${it.type}/${it.subtype}" } ?: "отсутствует")
+    // Free-form headers and error messages can contain identifiers. Only record recognized values.
+    val server = header("Server")?.substringBefore('/')?.lowercase()
+    if (server != null) append("; Server=").append(if (server in setOf("ddos-guard", "cloudflare", "nginx", "openresty", "envoy", "apache")) server else "другой")
+    retryAfterSeconds()?.let { append("; Retry-After=").append(it) }
+    if (type?.subtype?.endsWith("json") == true) {
+        val obj = runCatching { Json.parseToJsonElement(peekBody(4096).string()) as? JsonObject }.getOrNull()
+        val category = ((obj?.get("detail") as? JsonObject)?.get("code") ?: obj?.get("code")) as? JsonPrimitive
+        when (category?.content) {
+            null -> Unit
+            "permission_denied", "forbidden", "not_authenticated", "authentication_failed", "rate_limited", "throttled", "access_denied" ->
+                append("; code=").append(category.content)
+            else -> append("; code=другой")
+        }
+    }
 }
