@@ -679,7 +679,6 @@ abstract class ReManga :
                 page.link.takeIf { it.isNotBlank() }?.let(url::resolve)
                     ?: throw IOException("ExManga вернула некорректный адрес изображения.")
             }
-        if (links.isEmpty()) throw IOException("ExManga вернула пустой список страниц главы.")
         if (links.size == EX_UPDATE_NOTICE_FILES.size &&
             links.map { it.pathSegments.last().lowercase() }.toSet() == EX_UPDATE_NOTICE_FILES
         ) {
@@ -928,7 +927,7 @@ abstract class ReManga :
         val id = exMangaDomain.toHttpUrl().resolve(page.url)?.queryParameter("id")
             ?: url.pathSegments.takeIf { it.size == 4 && it.first() == "storage" }?.get(2)?.toLongOrNull()?.toString()
         if (id == null) {
-            // The shared banner in legacy lists has no chapter ID of its own.
+            if (url.isExMangaBanner) throw IOException("В Mihon сохранён старый список страниц ExManga. Очистите кэш глав в Mihon и откройте главу заново.")
             return exImageRequest(url)
         }
         return restoreExImage(id, url, page.index)
@@ -940,7 +939,9 @@ abstract class ReManga :
         fun samePath(p: Page) = p.imageUrl?.toHttpUrlOrNull()?.let {
             it.scheme == oldUrl.scheme && it.host == oldUrl.host && it.port == oldUrl.port && it.encodedPath == oldUrl.encodedPath
         } == true
-        val match = pages.getOrNull(index)?.takeIf(::samePath) ?: pages.firstOrNull(::samePath)
+        val match = pages.getOrNull(index)?.takeIf {
+            samePath(it) || (oldUrl.isExMangaBanner && it.imageUrl?.toHttpUrlOrNull()?.isExMangaBanner == true)
+        } ?: pages.firstOrNull(::samePath)
             ?: throw IOException("Список страниц ExManga изменился. Очистите кэш глав в Mihon и откройте главу заново.")
         return Request.Builder().url(checkNotNull(match.imageUrl)).build()
     }

@@ -27,16 +27,29 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.time.Duration.Companion.days
 
+private val bannerPath = Regex("""/storage/_/exmanga\d+\.(?:jpe?g|png|webp)""", RegexOption.IGNORE_CASE)
+
+internal val HttpUrl.isExMangaBanner: Boolean
+    get() = bannerPath.matches(encodedPath)
+
 internal class ExMangaPageCache(private val directory: File) : Interceptor {
     private val downloadLock = Mutex()
 
     fun isAvailable(url: HttpUrl): Boolean {
         val page = url.fragment?.let(cachePage::matchEntire) ?: return false
-        return File(directory, "${page.groupValues[1]}.zip").isFile
+        val archive = File(directory, "${page.groupValues[1]}.zip")
+        if (!archive.isFile) return false
+        // Older versions could cache a chapter consisting of just the shared banner.
+        return !url.isExMangaBanner || try {
+            ZipFile(archive).use { it.size() > 1 }
+        } catch (_: IOException) {
+            false
+        }
     }
 
     suspend fun preload(links: List<HttpUrl>, account: String, fetch: suspend (HttpUrl) -> Response): List<HttpUrl> {
-        if (links.isEmpty()) return emptyList()
+        val firstContent = links.indexOfFirst { !it.isExMangaBanner }
+        if (firstContent < 0) throw ExMangaChapterMissingException()
         val key = Buffer().apply {
             writeUtf8(account).writeByte(0)
             links.forEach { writeUtf8(it.toString()).writeByte(0) }
@@ -48,7 +61,7 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
                     Files.createDirectories(directory.toPath())
                     val pending = File.createTempFile("chapter-", ".part", directory)
                     try {
-                        writeChapter(pending, links, fetch)
+                        writeChapter(pending, links, firstContent, fetch)
                         currentCoroutineContext().ensureActive()
                         Files.move(pending.toPath(), archive.toPath(), ATOMIC_MOVE)
                     } finally {
@@ -65,19 +78,23 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
         }
     }
 
-    private suspend fun writeChapter(file: File, links: List<HttpUrl>, fetch: suspend (HttpUrl) -> Response) {
+    private suspend fun writeChapter(file: File, links: List<HttpUrl>, firstContent: Int, fetch: suspend (HttpUrl) -> Response) {
         ZipOutputStream(file.outputStream().buffered()).use { zip ->
             zip.setLevel(Deflater.NO_COMPRESSION)
             val buffer = ByteArray(32 * 1024)
-            links.forEachIndexed { index, link ->
+            // Fetch the first manga page first. ZIP entries and the reader still use the manifest order.
+            val order = if (firstContent == 0) links.indices else listOf(firstContent) + links.indices.filter { it != firstContent }
+            for (index in order) {
+                val link = links[index]
                 currentCoroutineContext().ensureActive()
                 try {
                     fetch(link).use { writePage(it, zip, index, buffer) }
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
                     val failure = e as? PageFailure
-                    // The first file is a banner. A missing second file means the chapter is unavailable.
-                    if (index == 1 && failure?.httpCode == 404) throw ExMangaChapterMissingException(failure)
+                    if (failure?.httpCode == 404 && index == maxOf(1, firstContent)) {
+                        throw ExMangaChapterMissingException(failure)
+                    }
                     val page = "Страница ${index + 1} из ${links.size} (${link.pathSegments.last()})"
                     val reason = failure?.message ?: "не удалось загрузить или сохранить файл (${e.javaClass.simpleName})"
                     throw IOException("ExManga: $page — $reason", e)
