@@ -44,6 +44,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.CacheControl
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -269,6 +271,7 @@ abstract class ReManga :
     }
 
     override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = apply { interceptors().add(0, exPageCache) }
+        .cookieJar(exImageCookieJar(network.client.cookieJar))
         .addGlobalSignR46TrustAnchor()
         .addInterceptor(DiagnosticsInterceptor)
         .addNetworkInterceptor(RequestTrace.networkInterceptor)
@@ -946,11 +949,26 @@ abstract class ReManga :
         return Request.Builder().url(checkNotNull(match.imageUrl)).build()
     }
 
-    private fun exImageRequest(url: HttpUrl, chapter: ExLogChapter? = null): Request {
+    private fun HttpUrl.isExMangaOrigin(): Boolean {
         val api = exMangaDomain.toHttpUrl()
+        return scheme == api.scheme && host == api.host && port == api.port
+    }
+
+    private fun exImageCookieJar(delegate: CookieJar): CookieJar = object : CookieJar by delegate {
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val cookies = delegate.loadForRequest(url)
+            if (!url.isHttps || !url.encodedPath.startsWith("/storage/") || !url.isExMangaOrigin()) return cookies
+            val token = preferences.getString(EX_TOKEN_PREF, null)?.takeIf { it.isNotBlank() } ?: return cookies
+            // Storage authenticates the signed image request with a cookie. Let OkHttp scope it on each redirect.
+            val session = Cookie.Builder().name("token").value(token).hostOnlyDomain(url.host).path("/storage/").secure().build()
+            return cookies.filterNot { it.name == session.name } + session
+        }
+    }
+
+    private fun exImageRequest(url: HttpUrl, chapter: ExLogChapter? = null): Request {
         val request = Request.Builder().url(url.newBuilder().fragment(null).build()).headers(exHeaders("image/webp,image/apng,image/*,*/*;q=0.8"))
             .tag(ExLogChapter::class.java, chapter)
-        if (url.scheme != api.scheme || url.host != api.host || url.port != api.port) {
+        if (url.encodedPath.startsWith("/storage/") || !url.isExMangaOrigin()) {
             request.removeHeader("Authorization")
         }
         return request.build()
