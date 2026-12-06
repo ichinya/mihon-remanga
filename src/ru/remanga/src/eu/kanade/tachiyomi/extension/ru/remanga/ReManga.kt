@@ -49,7 +49,6 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -85,7 +84,8 @@ abstract class ReManga :
 
     private val exPageCache by lazy { ExMangaPageCache(applicationContext.cacheDir.resolve("remanga-ex-pages")) }
     private val exChapterLoader by lazy { ExMangaChapterLoader(exPageCache::isAvailable) }
-    private val missingTitles = LruCache<String, Long>(128)
+    private class MissingTitle(val name: String, val id: Long?, val until: Long)
+    private val missingTitles = LruCache<String, MissingTitle>(128)
     private val exLoginLock = Mutex()
     private val exAccountRevision = AtomicLong()
     private var lastRejectedLogin: RejectedLogin? = null
@@ -244,15 +244,30 @@ abstract class ReManga :
             if (title?.id == id) return dir to title
             preferences.edit().remove(prefKey).apply()
         }
-        if (name.isNotBlank()) {
+        return searchMovedTitle(id, name, null)
+    }
+
+    private suspend fun searchMovedTitle(id: Long?, name: String, oldDir: String?): Pair<String, TitleContentDto>? {
+        val slug = oldDir?.replaceFirst(DIR_DATE, "")
+        val slugQuery = slug.orEmpty().replace(Regex("[-_]+"), " ").trim()
+        val searchName = if (name.isBlank() && slug != null && oldDir != slug) findTitle(slug)?.displayName.orEmpty() else name
+        for (query in listOf(searchName.trim(), slugQuery).filter { it.isNotBlank() }.distinctBy { it.lowercase() }) {
             var page = 1
             do {
-                val results = searchTitles(page, name)
-                val match = results.results.firstOrNull { it.id == id && it.dir.isNotBlank() }
+                val results = searchTitles(page, query)
+                val match = if (id != null) {
+                    results.results.firstOrNull { it.id == id && it.dir.isNotBlank() && it.dir != oldDir }
+                } else {
+                    // ReManga adds, changes or removes a <dd.MM.yyyy> prefix. Names alone can match other editions.
+                    if (results.hasNextPage()) break
+                    val candidates = results.results.filter { it.dir.replaceFirst(DIR_DATE, "") == slug }.distinctBy { it.dir to it.id }
+                    if (candidates.size > 1) return null
+                    candidates.singleOrNull()?.takeIf { it.dir != oldDir && (it.id ?: 0L) > 0 }
+                }
                 if (match != null) {
                     val title = findTitle(match.dir)
-                    if (title?.id == id) {
-                        preferences.edit().putString(prefKey, match.dir).apply()
+                    if (title != null && title.id == match.id) {
+                        preferences.edit().putString("legacy_title_dir_${title.id}", match.dir).apply()
                         return match.dir to title
                     }
                 }
@@ -545,7 +560,6 @@ abstract class ReManga :
     private suspend fun resolveStoredTitle(key: String, name: String, chapters: List<SChapter>): Pair<String, TitleContentDto> {
         val idKey = "title_id_$key"
         val rememberedId = preferences.getLong(idKey, 0L).takeIf { it > 0 }
-        // A name can match a remake. Only a saved ReManga title ID identifies a moved library entry.
         val id = rememberedId ?: chapters.asSequence()
             .mapNotNull { SAVED_CHAPTER.matchEntire(it.url)?.groupValues?.get(1)?.toLongOrNull() }
             .distinct().take(2).toList().singleOrNull()?.takeIf { it > 0 }
@@ -558,33 +572,34 @@ abstract class ReManga :
             }
             preferences.edit().remove("legacy_title_dir_$id").apply()
         }
-        if (recentlyMissing(key)) throw IOException(MISSING_TITLE)
+        if (recentMiss(key)?.let { it.id == id && it.name == name } == true) throw IOException(MISSING_TITLE)
         val title = findTitle(key)
         if (title != null && (id == null || title.id == id)) {
             if (title.id > 0 && rememberedId != title.id) preferences.edit().putLong(idKey, title.id).apply()
             return key to title
         }
-        val resolved = id?.let { resolveLegacyTitle(it, name) }
+        val resolved = searchMovedTitle(id, name, key)
         if (resolved == null) {
             if (title != null) throw IOException("По этому адресу теперь другой тайтл. Найдите исходный тайтл по названию и воспользуйтесь миграцией в Mihon.")
-            throw missingTitle(key)
+            throw missingTitle(key, name, id)
         }
         preferences.edit().putLong(idKey, resolved.second.id).apply()
         return resolved
     }
 
-    private fun recentlyMissing(dir: String): Boolean = (missingTitles.get(dir) ?: 0L) > SystemClock.elapsedRealtime()
+    private fun recentMiss(dir: String): MissingTitle? = missingTitles.get(dir)?.takeIf { it.until > SystemClock.elapsedRealtime() }
 
-    private fun missingTitle(dir: String): IOException {
-        if (!recentlyMissing(dir)) {
-            missingTitles.put(dir, SystemClock.elapsedRealtime() + 60_000)
-            Diagnostics.error("GET ${titleApiUrl(dir)} → HTTP 404. Тайтл не найден.", source = "remanga")
+    private fun missingTitle(dir: String, name: String, id: Long?): IOException {
+        val report = recentMiss(dir) == null
+        missingTitles.put(dir, MissingTitle(name, id, SystemClock.elapsedRealtime() + 60_000))
+        if (report) {
+            Diagnostics.error("GET ${titleApiUrl(dir)} → HTTP 404. Тайтл не найден.", source = "remanga", manga = name.ifBlank { dir }, chapter = "")
         }
         return IOException(MISSING_TITLE)
     }
 
     private suspend fun findTitle(dir: String): TitleContentDto? {
-        if (recentlyMissing(dir)) return null
+        if (recentMiss(dir) != null) return null
         return apiGet(titleApiUrl(dir), allowNotFound = true).use { response ->
             if (response.code == 404) {
                 null
@@ -598,11 +613,13 @@ abstract class ReManga :
         if (url.host != baseUrl.toHttpUrl().host && url.host != "www.remanga.org" && url.host != API_URL.toHttpUrl().host) return null
         val key = url.titleDir() ?: return null
         val legacyId = url.legacyId(key)
-        val id = legacyId ?: preferences.getLong("title_id_$key", 0L).takeIf { it > 0 }
-        val dir = id?.let(::knownDir) ?: if (legacyId == null) key else return null
+        val (dir, title) = if (legacyId == null) {
+            resolveStoredTitle(key, "", emptyList())
+        } else {
+            resolveLegacyTitle(legacyId, "") ?: return null
+        }
+        if (!title.hasData) return null
         val manga = SManga.create().apply { this.url = if (legacyId == null) key else dir }
-        val title = findTitle(dir) ?: throw missingTitle(dir)
-        if (!title.hasData || (id != null && title.id != id)) return null
         return title.toSManga(manga, baseUrl)
     }
 
@@ -614,7 +631,7 @@ abstract class ReManga :
             knownDir(id)
         } else {
             key?.let {
-                knownDir(preferences.getLong("title_id_$it", 0L)) ?: it.takeUnless(::recentlyMissing)
+                knownDir(preferences.getLong("title_id_$it", 0L)) ?: it.takeIf { dir -> recentMiss(dir) == null }
             }
         }
         val url = baseUrl.toHttpUrl().newBuilder()
@@ -638,13 +655,17 @@ abstract class ReManga :
         val response = apiGet(chapterApiUrl(chapterId).toHttpUrl())
         val detail = response.use { it.parseAs<ChapterDetailDto>() }
         val serverBase = (detail.server?.link ?: "$baseUrl/").trimEnd('/')
+        val servers = listOfNotNull(detail.server?.link, detail.server?.fallbackLink)
+            .mapNotNull { it.toHttpUrlOrNull() }.filter { it.isImageCdn && it.encodedPath == "/" }.distinctBy { it.host }
         val pages = detail.pages
             .flatten()
             .sortedBy { it.id }
             .mapIndexed { index, page ->
                 val link = page.link.takeIf { it.startsWith("http") }
                     ?: (serverBase + "/" + page.link.trimStart('/'))
-                Page(index, imageUrl = link)
+                val host = link.toHttpUrlOrNull()?.host
+                val alternate = if (servers.size == 2 && servers.any { it.host == host }) servers.first { it.host != host } else null
+                Page(index, url = alternate?.toString().orEmpty(), imageUrl = link)
             }
         if (pages.isEmpty()) {
             throw Exception("Содержимое главы пока недоступно на сервере remanga")
@@ -899,6 +920,7 @@ abstract class ReManga :
     private companion object {
         const val MISSING_TITLE = "ReManga не нашла тайтл по сохранённому адресу. Поищите его по названию. Если найдёте новую карточку, перенесите прогресс через миграцию в Mihon."
         val SAVED_CHAPTER = Regex("""/manga/(\d+)ch\d+""")
+        val DIR_DATE = Regex("""^<\d{2}\.\d{2}\.\d{4}>""")
         const val API_URL = "https://api.remanga.org/api"
         const val PAGE_SIZE = 30
         const val CHAPTERS_PER_PAGE = 100
@@ -922,6 +944,12 @@ abstract class ReManga :
     override fun imageRequest(page: Page): Request {
         val imageUrl = page.imageUrl ?: return super.imageRequest(page)
         val url = imageUrl.toHttpUrlOrNull() ?: return super.imageRequest(page)
+        if (url.isImageCdn) {
+            val request = super.imageRequest(page)
+            val mirror = page.url.toHttpUrlOrNull()?.takeIf { it.isImageCdn && it.host != url.host && it.encodedPath == "/" }
+                ?: return request
+            return request.newBuilder().tag(ImageMirror::class.java, ImageMirror(mirror.host)).build()
+        }
         val fragment = url.fragment ?: return super.imageRequest(page)
         if (fragment != "ex" && !fragment.startsWith("ex-cache/")) return super.imageRequest(page)
         if (exPageCache.isAvailable(url)) return Request.Builder().url(url).build()
@@ -972,25 +1000,5 @@ abstract class ReManga :
             request.removeHeader("Authorization")
         }
         return request.build()
-    }
-}
-
-/**
- * Remanga's image CDN (Cloudflare) intermittently blocks readers with 403/429; the same images
- * are served from the DDoS-Guard mirror.
- */
-private object ImageCdnFallbackInterceptor : Interceptor {
-    private const val PRIMARY_HOST = "img.reimg.org"
-    private const val FALLBACK_HOST = "img-reserve.reimg2.org"
-
-    override fun intercept(chain: Interceptor.Chain): Response {
-        val request = chain.request()
-        val response = chain.proceed(request)
-        if ((response.code == 403 || response.code == 429) && request.url.host == PRIMARY_HOST) {
-            response.close()
-            val fallbackUrl = request.url.newBuilder().host(FALLBACK_HOST).build()
-            return chain.proceed(request.newBuilder().url(fallbackUrl).build())
-        }
-        return response
     }
 }

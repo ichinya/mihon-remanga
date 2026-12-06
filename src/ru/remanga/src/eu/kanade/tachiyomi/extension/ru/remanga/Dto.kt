@@ -95,10 +95,13 @@ class TitleContentDto(
     internal val hasData: Boolean
         get() = mainName != null || branches.isNotEmpty()
 
+    internal val displayName: String?
+        get() = mainName ?: secondaryName
+
     internal fun coverUrl(baseUrl: String): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
 
     fun toSManga(manga: SManga, baseUrl: String): SManga = manga.apply {
-        title = mainName ?: secondaryName ?: this.title
+        title = displayName ?: this.title
         thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
         description = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).text() }
         genre = (genres.mapNotNull { it.name } + categories.mapNotNull { it.name })
