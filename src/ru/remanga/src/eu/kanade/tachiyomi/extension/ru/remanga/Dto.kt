@@ -82,6 +82,7 @@ class TitleContentDto(
     @SerialName("main_name") private val mainName: String? = null,
     @SerialName("secondary_name") private val secondaryName: String? = null,
     private val description: String? = null,
+    @SerialName("avg_rating") private val avgRating: JsonPrimitive? = null,
     private val status: StatusDto? = null,
     private val cover: CoverDto? = null,
     private val img: CoverDto? = null,
@@ -100,10 +101,19 @@ class TitleContentDto(
 
     internal fun coverUrl(baseUrl: String): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
 
-    fun toSManga(manga: SManga, baseUrl: String): SManga = manga.apply {
+    fun toSManga(manga: SManga, baseUrl: String, showRating: Boolean): SManga = manga.apply {
         title = displayName ?: this.title
         thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
-        description = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).text() }
+        val text = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).text() }
+        val rating = avgRating?.contentOrNull?.toDoubleOrNull()?.takeIf { showRating && it > 0 && it <= 10 }
+        description = if (rating == null) {
+            text
+        } else {
+            buildString {
+                append("Рейтинг ReManga — ").append(rating.toString().removeSuffix(".0").replace('.', ',')).append(" из 10")
+                if (!text.isNullOrBlank()) append("\n\n").append(text)
+            }
+        }
         genre = (genres.mapNotNull { it.name } + categories.mapNotNull { it.name })
             .distinct()
             .joinToString()
@@ -202,7 +212,7 @@ class ChapterItemDto(
             append("Глава ").append(chapter ?: id.toString())
             this@ChapterItemDto.name?.takeIf { it.isNotEmpty() }?.let { append(" ").append(it) }
             if (showFreeDate && isLocked) {
-                formatFreeDate(pubDate)?.let { append(" (free ").append(it).append(")") }
+                formatFreeDate(pubDate)?.let { append(" (бесплатно с ").append(it).append(")") }
             }
         }
         name = if (isLocked && exMatch == null) "$NO_EX_ICON$chapterTitle" else chapterTitle

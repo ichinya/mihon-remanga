@@ -24,7 +24,6 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.applicationContext
-import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -80,6 +79,8 @@ abstract class ReManga :
 
     private val showFreeDate get() = preferences.getBoolean(SHOW_FREE_DATE_PREF, true)
 
+    private val showRating get() = preferences.getBoolean(SHOW_RATING_PREF, true)
+
     private val useExManga get() = preferences.getBoolean(EX_PAID_PREF, true)
 
     private val exPageCache by lazy { ExMangaPageCache(applicationContext.cacheDir.resolve("remanga-ex-pages")) }
@@ -111,33 +112,37 @@ abstract class ReManga :
         class Failed(val reason: String, val readerMessage: String = reason, val credentialsRejected: Boolean = false) : ExLogin
     }
 
-    private data class LoginSettings(val domain: String, val email: String, val password: String)
+    private data class LoginSettings(val domain: String, val email: String, val password: String, val revision: Long)
     private class RejectedLogin(val settings: LoginSettings, val message: String, val delay: Long, val retryAt: Long)
 
     private fun loginSettings() = LoginSettings(
         exMangaDomain,
         preferences.getString(EX_EMAIL_PREF, null)?.trim().orEmpty(),
         preferences.getString(EX_PASSWORD_PREF, null).orEmpty(),
+        exAccountRevision.get(),
     )
 
-    /**
-     * Some ExManga chapters require an account. Logs in with the stored email/password once and
-     * Only replace the rejected token if another concurrent request hasn't already refreshed it.
-     */
-    private suspend fun ensureExToken(rejectedAuth: String? = null, authRequest: ExChapterAuthRequest? = null): ExLogin = exLoginLock.withLock {
+    // A manual login checks the credentials even if the reader still has a cached token.
+    private suspend fun ensureExToken(
+        rejectedAuth: String? = null,
+        authRequest: ExChapterAuthRequest? = null,
+        manualSettings: LoginSettings? = null,
+    ): ExLogin = exLoginLock.withLock {
+        val settings = loginSettings()
+        if (manualSettings != null && manualSettings != settings) return@withLock ExLogin.Failed(ACCOUNT_CHANGED)
         val token = preferences.getString(EX_TOKEN_PREF, null)
-        if (!token.isNullOrBlank() && "Bearer $token" != rejectedAuth) {
+        if (manualSettings == null && !token.isNullOrBlank() && "Bearer $token" != rejectedAuth) {
             lastRejectedLogin = null
             return@withLock ExLogin.Cached
         }
-        if (token != null) preferences.edit().remove(EX_TOKEN_PREF).apply()
-        val settings = loginSettings()
+        if (token != null && manualSettings == null) preferences.edit().remove(EX_TOKEN_PREF).apply()
         val previous = lastRejectedLogin?.takeIf { it.settings == settings }
         if (previous != null && SystemClock.elapsedRealtime() < previous.retryAt) {
             return@withLock ExLogin.Failed("Повтор входа отложен после отказа ExManga.", previous.message)
         }
         val result = login(settings, authRequest)
         lastRejectedLogin = if (result is ExLogin.Failed && result.credentialsRejected) {
+            if (manualSettings != null && token != null) preferences.edit().remove(EX_TOKEN_PREF).apply()
             val delay = nextRetryDelaySeconds(previous?.delay ?: 0)
             RejectedLogin(settings, result.readerMessage, delay, SystemClock.elapsedRealtime() + delay * 1000)
         } else {
@@ -180,7 +185,7 @@ abstract class ReManga :
                 if (body.success == false) {
                     val reason = authErrorCode(body.data) ?: "success=false"
                     val message = loginRejection(reason, "ExManga отклонила запрос входа.")
-                    return ExLogin.Failed("$status, сервер отклонил вход ($reason).", message)
+                    return ExLogin.Failed("$status, сервер отклонил вход ($reason).", message, credentialsRejected = reason == "invalid_credentials")
                 }
                 val value = when (val data = body.data) {
                     is JsonObject -> data["token"] ?: data["accessToken"] ?: data["access_token"] ?: data["jwt"]
@@ -188,10 +193,7 @@ abstract class ReManga :
                 }
                 val token = (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                 if (token.isNullOrBlank()) return ExLogin.Failed("$status, в ответе нет токена.", "В ответе ExManga нет токена для входа.")
-                if (settings != loginSettings()) {
-                    return ExLogin.Failed("Настройки ExManga изменились во время входа. Повторите запрос.")
-                }
-                preferences.edit().putString(EX_TOKEN_PREF, token).apply()
+                if (!saveExToken(settings, token)) return ExLogin.Failed(ACCOUNT_CHANGED)
                 ExLogin.Authenticated
             }
         } catch (e: CancellationException) {
@@ -308,15 +310,22 @@ abstract class ReManga :
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         SwitchPreferenceCompat(screen.context).apply {
             key = SHOW_LOCKED_PREF
-            title = "Show locked chapters"
-            summary = "Show paid chapters that require a purchase or premium subscription"
+            title = "Показывать платные главы"
+            summary = "Включать в список главы, для которых нужна покупка или подписка"
             setDefaultValue(true)
         }.also(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
             key = SHOW_FREE_DATE_PREF
-            title = "Show free publication date"
-            summary = "Show the date when locked chapters become free to read"
+            title = "Показывать дату бесплатного доступа"
+            summary = "Указывать в названии главы, когда её можно будет читать бесплатно"
+            setDefaultValue(true)
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = SHOW_RATING_PREF
+            title = "Показывать рейтинг в начале описания"
+            summary = "Чтобы увидеть изменения, обновите карточку тайтла"
             setDefaultValue(true)
         }.also(screen::addPreference)
 
@@ -327,6 +336,12 @@ abstract class ReManga :
             setDefaultValue(true)
         }.also(screen::addPreference)
 
+        var loginButton: Preference? = null
+        fun resetLogin() {
+            clearExSession()
+            loginButton?.summary = LOGIN_HINT
+        }
+
         EditTextPreference(screen.context).apply {
             key = EX_DOMAIN_PREF
             title = "Адрес API ExManga"
@@ -335,7 +350,7 @@ abstract class ReManga :
             setOnPreferenceChangeListener { _, newValue ->
                 val url = (newValue as? String)?.trim()?.trimEnd('/') ?: return@setOnPreferenceChangeListener false
                 if (url.isNotEmpty() && url.toHttpUrlOrNull()?.isHttps != true) return@setOnPreferenceChangeListener false
-                if (url.ifEmpty { DEFAULT_EX_DOMAIN } != exMangaDomain) clearExSession()
+                if (url.ifEmpty { DEFAULT_EX_DOMAIN } != exMangaDomain) resetLogin()
                 true
             }
         }.also(screen::addPreference)
@@ -343,25 +358,36 @@ abstract class ReManga :
         EditTextPreference(screen.context).apply {
             key = EX_EMAIL_PREF
             title = "ExManga: email аккаунта"
-            summary = "Нужен для платных глав, закрытых аккаунтом"
+            summary = "Укажите email и пароль, затем нажмите «Войти в ExManga»"
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
-                clearExSession()
-                newValue is String
+                if (newValue !is String) return@setOnPreferenceChangeListener false
+                if (newValue.trim() != loginSettings().email) resetLogin()
+                true
             }
         }.also(screen::addPreference)
+
+        fun passwordStatus(password: String) = if (password.isEmpty()) "Пароль не задан" else "Пароль сохранён"
 
         EditTextPreference(screen.context).apply {
             key = EX_PASSWORD_PREF
             title = "ExManga: пароль аккаунта"
-            summary = if (preferences.getString(EX_TOKEN_PREF, null) != null) "вход выполнен" else "не задан"
+            summary = passwordStatus(loginSettings().password)
             setDefaultValue("")
             setOnBindEditTextListener { it.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD }
             setOnPreferenceChangeListener { _, newValue ->
-                clearExSession()
-                newValue is String
+                if (newValue !is String) return@setOnPreferenceChangeListener false
+                if (newValue != loginSettings().password) resetLogin()
+                summary = passwordStatus(newValue)
+                true
             }
         }.also(screen::addPreference)
+
+        loginButton = screen.actionPreference(
+            key = "exmanga_login",
+            title = "Войти в ExManga",
+            summary = if (preferences.getString(EX_TOKEN_PREF, null).isNullOrBlank()) LOGIN_HINT else "Сеанс сохранён. Нажмите, чтобы войти заново",
+        ) { loginFromSettings(screen.context, it) }
 
         EditTextPreference(screen.context).apply {
             key = EX_NAME_PREF
@@ -369,6 +395,12 @@ abstract class ReManga :
             summary = "До 12 символов — только если аккаунта ещё нет"
             setDefaultValue("")
         }.also(screen::addPreference)
+
+        screen.actionPreference(
+            key = "exmanga_register",
+            title = "Зарегистрироваться в ExManga",
+            summary = "Создать аккаунт по указанным имени, email и паролю и войти в него",
+        ) { registerExAccount(screen.context, loginButton) }
 
         SwitchPreferenceCompat(screen.context).apply {
             key = AUTO_UPLOAD_PREF
@@ -387,25 +419,22 @@ abstract class ReManga :
     // The keiyoushi stubs only expose DialogPreference subclasses with a Context ctor, and tapping
     // any of them opens its dialog (crashing if the row has no key). Plain Preference — no dialog,
     // pure click handling — is only present in the app at runtime, so build it reflectively.
-    private fun addDiagnosticsPreferences(screen: PreferenceScreen) {
-        val context = screen.context
-
-        fun actionPreference(key: String, title: String, summary: String, action: () -> Unit) {
-            val preference = runCatching {
-                Preference::class.java.getConstructor(Context::class.java).newInstance(context) as Preference
-            }.getOrNull() ?: return
-            preference.apply {
-                this.key = key
-                this.title = title
-                this.summary = summary
-                setOnPreferenceClickListener {
-                    action()
-                    true
-                }
-            }
-            screen.addPreference(preference)
+    private fun PreferenceScreen.actionPreference(key: String, title: String, summary: String, action: (Preference) -> Unit): Preference? {
+        val preference = runCatching {
+            Preference::class.java.getConstructor(Context::class.java).newInstance(context) as Preference
+        }.getOrNull() ?: return null
+        preference.key = key
+        preference.title = title
+        preference.summary = summary
+        preference.setOnPreferenceClickListener {
+            action(preference)
+            true
         }
+        addPreference(preference)
+        return preference
+    }
 
+    private fun addDiagnosticsPreferences(screen: PreferenceScreen) = with(screen) {
         actionPreference(
             key = "diagnostics_last_error",
             title = "Последняя ошибка",
@@ -440,11 +469,29 @@ abstract class ReManga :
                 Toast.makeText(context, "Лог очищен", Toast.LENGTH_SHORT).show()
             },
         )
-        actionPreference(
-            key = "exmanga_register",
-            title = "Зарегистрироваться в ExManga",
-            summary = "Создаёт аккаунт по имени/email/паролю выше и входит в него",
-        ) { registerExAccount(context) }
+    }
+
+    private fun loginFromSettings(context: Context, button: Preference) {
+        val settings = loginSettings()
+        button.setEnabled(false)
+        button.summary = "Выполняется вход…"
+        CoroutineScope(Dispatchers.Main).launch {
+            val message = try {
+                when (val result = withContext(Dispatchers.IO) { ensureExToken(manualSettings = settings) }) {
+                    is ExLogin.Failed -> result.readerMessage
+                    else -> "Вход в ExManga выполнен"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                "Не удалось завершить вход в ExManga из-за ошибки сети."
+            } finally {
+                button.setEnabled(true)
+            }
+            if (settings != loginSettings()) return@launch
+            button.summary = message
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun shareLog(context: Context) {
@@ -465,10 +512,10 @@ abstract class ReManga :
      * replicated here. The API answers with a JWT in `data` on success, or `success:false`
      * with the reason in `data`.
      */
-    private fun registerExAccount(context: Context) {
+    private fun registerExAccount(context: Context, loginButton: Preference?) {
         val name = preferences.getString(EX_NAME_PREF, null)?.trim().orEmpty()
-        val email = preferences.getString(EX_EMAIL_PREF, null)?.trim().orEmpty()
-        val password = preferences.getString(EX_PASSWORD_PREF, null).orEmpty()
+        val settings = loginSettings()
+        val (domain, email, password) = settings
         if (name.isEmpty() || email.isEmpty() || password.isEmpty()) {
             Toast.makeText(context, "Заполните имя, email и пароль выше", Toast.LENGTH_LONG).show()
             return
@@ -477,12 +524,11 @@ abstract class ReManga :
             Toast.makeText(context, "Имя — до 12 символов, пароль — от 6 символов", Toast.LENGTH_LONG).show()
             return
         }
-        preferences.edit().remove(EX_TOKEN_PREF).apply()
         CoroutineScope(Dispatchers.IO).launch {
             val (ok, message) = runCatching {
                 client.post(
-                    "$exMangaDomain/auth/register",
-                    exHeaders(),
+                    "$domain/auth/register",
+                    exHeaders().newBuilder().removeAll("Authorization").build(),
                     ExRegisterDto(name, email, password).toJsonRequestBody(),
                     ensureSuccess = false,
                 ).use { resp ->
@@ -490,18 +536,21 @@ abstract class ReManga :
                         false to exReason(resp)
                     } else {
                         val body = resp.parseAs<ExAuthResponseDto>()
-                        val token = (body.data as? JsonPrimitive)?.content
+                        val token = (body.data as? JsonPrimitive)?.contentOrNull
                         if (body.success == true && !token.isNullOrBlank()) {
-                            preferences.edit().putString(EX_TOKEN_PREF, token).apply()
-                            true to "Аккаунт создан, вход выполнен"
+                            if (saveExToken(settings, token)) {
+                                true to "Аккаунт создан, вход выполнен"
+                            } else {
+                                false to ACCOUNT_CHANGED
+                            }
                         } else {
                             false to "Ошибка: ${(body.data as? JsonPrimitive)?.content ?: "ответ сервера не распознан"}"
                         }
                     }
                 }
             }.getOrElse { e -> false to "Ошибка сети: ${e.message?.take(80)}" }
-            if (!ok) error("exmanga: register failed: $message")
             withContext(Dispatchers.Main) {
+                if (ok && settings == loginSettings()) loginButton?.summary = "Вход в ExManga выполнен"
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
         }
@@ -523,17 +572,14 @@ abstract class ReManga :
         val trimmed = query.trim()
         // The v2 catalog ignores `query` — text search lives on its own endpoint and ignores filters.
         if (trimmed.isNotEmpty()) return fetchSearchList(page, trimmed)
-        return fetchCatalogList(page) {
-            filters.firstInstanceOrNull<SortFilter>()?.selected?.takeIf { it.isNotEmpty() }
-                ?.let { addQueryParameter("ordering", it) }
-            filters.firstInstanceOrNull<TypeFilter>()?.selected?.takeIf { it.isNotEmpty() }
-                ?.let { addQueryParameter("type", it) }
-            filters.firstInstanceOrNull<AgeRatingFilter>()?.selected?.takeIf { it.isNotEmpty() }
-                ?.let { addQueryParameter("age_limit", it) }
-        }
+        return fetchCatalogList(page) { addCatalogFilters(filters) }
     }
 
-    override fun getFilterList(data: JsonElement?): FilterList = filterList()
+    override val supportsFilterFetching = true
+
+    override suspend fun fetchFilterData(): JsonElement = apiGet(catalogFormUrl(API_URL)).parseCatalogForm()
+
+    override fun getFilterList(data: JsonElement?): FilterList = filterList(data)
 
     override suspend fun fetchMangaUpdate(
         manga: SManga,
@@ -550,7 +596,7 @@ abstract class ReManga :
             resolveStoredTitle(key, manga.title, chapters)
         }
         trackManga(dir)
-        val updatedManga = if (fetchDetails) title.toSManga(manga, baseUrl) else manga
+        val updatedManga = if (fetchDetails) title.toSManga(manga, baseUrl, showRating) else manga
         Diagnostics.ctxManga = updatedManga.title
         Diagnostics.ctxChapter = null
         val updatedChapters = if (fetchChapters) fetchChapters(title) else chapters
@@ -620,7 +666,7 @@ abstract class ReManga :
         }
         if (!title.hasData) return null
         val manga = SManga.create().apply { this.url = if (legacyId == null) key else dir }
-        return title.toSManga(manga, baseUrl)
+        return title.toSManga(manga, baseUrl, showRating)
     }
 
     override fun getMangaUrl(manga: SManga): String {
@@ -683,6 +729,14 @@ abstract class ReManga :
         }
     }
 
+    @Synchronized
+    private fun saveExToken(settings: LoginSettings, token: String): Boolean {
+        if (settings != loginSettings()) return false
+        preferences.edit().putString(EX_TOKEN_PREF, token).apply()
+        return true
+    }
+
+    @Synchronized
     private fun clearExSession() {
         preferences.edit().remove(EX_TOKEN_PREF).apply()
         exAccountRevision.incrementAndGet()
@@ -926,6 +980,7 @@ abstract class ReManga :
         const val CHAPTERS_PER_PAGE = 100
         const val SHOW_LOCKED_PREF = "show_locked_chapters"
         const val SHOW_FREE_DATE_PREF = "show_free_publication_date"
+        const val SHOW_RATING_PREF = "show_rating"
         const val AUTO_UPLOAD_PREF = "auto_upload_logs"
         const val EX_PAID_PREF = "read_paid_via_exmanga"
         const val EX_DOMAIN_PREF = "exmanga_domain"
@@ -933,6 +988,8 @@ abstract class ReManga :
         const val DEFAULT_EX_DOMAIN = "https://exmanga.org/api"
         const val EX_API_MIGRATED_PREF = "exmanga_api_path_migrated"
         const val EX_EMAIL_PREF = "exmanga_email"
+        const val ACCOUNT_CHANGED = "Настройки ExManga изменились во время входа. Повторите запрос."
+        const val LOGIN_HINT = "Нажмите, чтобы войти с указанными email и паролем"
         const val EX_PASSWORD_PREF = "exmanga_password"
         const val EX_TOKEN_PREF = "exmanga_token"
         const val EX_NAME_PREF = "exmanga_name"
