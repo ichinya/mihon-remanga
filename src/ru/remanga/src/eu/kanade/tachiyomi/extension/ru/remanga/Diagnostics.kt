@@ -4,6 +4,7 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import keiyoushi.utils.applicationContext
+import keiyoushi.utils.parseAs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -11,7 +12,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -27,67 +27,46 @@ import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.security.SecureRandom
 import java.security.cert.CertPathValidatorException
 import java.security.cert.X509Certificate
 import java.time.Instant
 import java.time.LocalDateTime
-import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLHandshakeException
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * Structured diagnostics log: JSONL files, one per day (`logs/2026-11-03.jsonl`,
  * one entry object per line). Entry fields: id, ts, level (INFO|ERROR), source
  * (remanga|exmanga|…), manga, chapter, ver, msg.
- * Export converts entries to readable txt; upload ships raw day files to the log server,
- * which deduplicates entries by id — files are deleted locally after a successful upload.
+ * Only accepted or previously stored IDs are removed from the local log.
  */
 internal object Diagnostics {
 
     private const val LOG_SERVER = "https://logging.tw1.ru/api.php"
-    private const val UPLOAD_MAX_FILES = 8
-    private const val UPLOAD_MAX_FILE_BYTES = 512 * 1024
     private const val MAX_MSG_LEN = 4000
     private val signedUrlParameter = Regex("""([?&]sign=)[^&#\s]+""", RegexOption.IGNORE_CASE)
-    private const val EXPORT_MAX_CHARS = 300_000
     private const val UPLOAD_THROTTLE_MS = 5 * 60_000L
-    private const val KEEP_DAYS = 7L
     private const val TOAST_INTERVAL_MS = 60_000L
 
     @Volatile
     var autoUploadEnabled = false
 
-    /** Source of the most recent activity, used as fallback for entries without an explicit one. */
-    @Volatile
-    var ctxSource: String? = null
-
-    @Volatile
-    var ctxManga: String? = null
-
-    @Volatile
-    var ctxChapter: String? = null
+    private val log by lazy { DiagnosticLog(logsDir()) }
+    private val logClient by lazy { OkHttpClient() }
+    private val uploading = java.util.concurrent.atomic.AtomicBoolean()
 
     private val lock = Any()
     private var lastToastAt = 0L
     private var lastUploadAt = 0L
 
     private val tsFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    private val dayFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-    private val json = Json
 
     fun logsDir(): File = File(
         applicationContext.getExternalFilesDir(null) ?: applicationContext.filesDir,
         "logs",
     ).apply { mkdirs() }
 
-    /** Legacy plain-text log from older builds — removed once the new JSONL flow ships. */
+    @Synchronized
     fun deviceId(): String {
         val prefs = applicationContext.getSharedPreferences("remanga_diagnostics", 0)
         return prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
@@ -121,52 +100,14 @@ internal object Diagnostics {
             put("id", UUID.randomUUID().toString())
             put("ts", System.currentTimeMillis())
             put("level", level)
-            put("source", (source ?: ctxSource ?: "").take(20))
-            put("manga", (manga ?: ctxManga ?: "").take(150))
-            put("chapter", (chapter ?: ctxChapter ?: "").take(150))
+            put("source", (source ?: "").take(20))
+            put("manga", (manga ?: "").take(150))
+            put("chapter", (chapter ?: "").take(150))
             put("ver", version)
             val safeMessage = signedUrlParameter.replace(msg) { "${it.groupValues[1]}<redacted>" }
             put("msg", safeMessage.take(MAX_MSG_LEN - versionLine.length) + versionLine)
         }
-        synchronized(lock) {
-            runCatching { appendEntry(entry) }
-        }
-    }
-
-    private fun appendEntry(entry: JsonObject) {
-        val day = LocalDateTime.now().format(dayFormat)
-        val file = File(logsDir(), "$day.jsonl")
-        if (file.exists() && file.length() > UPLOAD_MAX_FILE_BYTES) return // day file over limit
-        file.appendText(entry.toString() + "\n")
-        cleanupOldDays()
-    }
-
-    private fun cleanupOldDays() {
-        val cutoff = System.currentTimeMillis() - KEEP_DAYS * 24 * 60 * 60 * 1000
-        dayFiles()?.forEach { f ->
-            val day = runCatching {
-                LocalDateTime.parse(f.nameWithoutExtension, dayFormat)
-            }.getOrNull()
-            if (day != null && day.toLocalDate().atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli() < cutoff) {
-                f.delete()
-            }
-        }
-    }
-
-    private fun dayFiles(): Array<File>? = logsDir().listFiles { f -> f.name.endsWith(".jsonl") }
-
-    private fun readAllEntries(): List<JsonObject> {
-        val files = dayFiles() ?: return emptyList()
-        val entries = mutableListOf<JsonObject>()
-        for (f in files.sortedBy { it.name }) {
-            for (line in f.readLines()) {
-                if (line.isBlank()) continue
-                runCatching {
-                    entries += json.parseToJsonElement(line).jsonObject
-                }
-            }
-        }
-        return entries.sortedBy { it["ts"]?.jsonPrimitive?.longOrNull ?: 0L }
+        runCatching { log.append(entry) }
     }
 
     private fun saveLastSummary(msg: String, source: String?, manga: String?, chapter: String?) {
@@ -192,33 +133,28 @@ internal object Diagnostics {
     }.getOrNull()
 
     /** JSONL entries converted to a readable txt block for the share button. */
-    fun exportTxt(): String {
-        val entries = readAllEntries()
-        if (entries.isEmpty()) return "Лог пуст — записей нет."
-        val text = entries.joinToString("\n") { e ->
-            val ts = e["ts"]?.jsonPrimitive?.longOrNull ?: 0L
-            val timeStr = LocalDateTime.ofInstant(Instant.ofEpochMilli(ts), ZoneOffset.systemDefault()).format(tsFormat)
-            val level = e["level"]?.jsonPrimitive?.content ?: "?"
-            val source = e["source"]?.jsonPrimitive?.content.orEmpty()
-            val manga = e["manga"]?.jsonPrimitive?.content.orEmpty()
-            val chapter = e["chapter"]?.jsonPrimitive?.content.orEmpty()
-            val msg = e["msg"]?.jsonPrimitive?.content.orEmpty()
-            buildString {
-                append(timeStr).append(' ').append(level)
-                if (source.isNotEmpty()) append(" [").append(source).append(']')
-                if (manga.isNotEmpty()) {
-                    append(' ').append(manga)
-                    if (chapter.isNotEmpty()) append(" / ").append(chapter)
-                }
-                if (msg.isNotEmpty()) append(": ").append(msg)
+    fun exportTxt(): String = log.recentText { e ->
+        val ts = e["ts"]?.jsonPrimitive?.longOrNull ?: 0L
+        val timeStr = LocalDateTime.ofInstant(Instant.ofEpochMilli(ts), java.time.ZoneId.systemDefault()).format(tsFormat)
+        val level = e["level"]?.jsonPrimitive?.content ?: "?"
+        val source = e["source"]?.jsonPrimitive?.content.orEmpty()
+        val manga = e["manga"]?.jsonPrimitive?.content.orEmpty()
+        val chapter = e["chapter"]?.jsonPrimitive?.content.orEmpty()
+        val msg = e["msg"]?.jsonPrimitive?.content.orEmpty()
+        buildString {
+            append(timeStr).append(' ').append(level)
+            if (source.isNotEmpty()) append(" [").append(source).append(']')
+            if (manga.isNotEmpty()) {
+                append(' ').append(manga)
+                if (chapter.isNotEmpty()) append(" / ").append(chapter)
             }
+            if (msg.isNotEmpty()) append(": ").append(msg)
         }
-        return text.takeLast(EXPORT_MAX_CHARS)
-    }
+    }.ifEmpty { "Лог пуст — записей нет." }
 
     fun clear() {
         runCatching {
-            dayFiles()?.forEach { it.delete() }
+            log.clear()
             applicationContext.getSharedPreferences("remanga_diagnostics", 0)
                 .edit()
                 .remove("last_error_summary")
@@ -229,55 +165,35 @@ internal object Diagnostics {
     // ============================== отправка ==============================
 
     /** Fire-and-forget upload, throttled to once per 5 minutes for the automatic mode. */
-    fun uploadAsync(done: ((Boolean, String) -> Unit)? = null) {
+    private fun uploadAsync() {
         val now = System.currentTimeMillis()
-        synchronized(lock) {
-            if (now - lastUploadAt < UPLOAD_THROTTLE_MS && done == null) return
-            lastUploadAt = now
-        }
-        CoroutineScope(Dispatchers.IO).launch {
-            val (ok, msg) = uploadNow()
-            done?.invoke(ok, msg)
-        }
+        if (now - lastUploadAt < UPLOAD_THROTTLE_MS) return
+        lastUploadAt = now
+        CoroutineScope(Dispatchers.IO).launch { uploadNow() }
     }
 
-    /** Ships raw day files; the server deduplicates entries by id, so re-sends are safe. */
-    fun uploadNow(): Pair<Boolean, String> {
-        val files = dayFiles()?.sortedBy { it.name }?.take(UPLOAD_MAX_FILES) ?: return true to "Логов нет"
-        if (files.isEmpty()) return true to "Логов нет"
-        val client = OkHttpClient()
-        var sent = 0
-        for (f in files) {
-            val payload = runCatching { f.readText() }.getOrNull() ?: continue
-            if (payload.isBlank()) {
-                f.delete()
-                continue
-            }
+    fun uploadNow(): String {
+        if (!uploading.compareAndSet(false, true)) return "Отправка уже выполняется."
+        try {
             val url = LOG_SERVER.toHttpUrl().newBuilder()
                 .addQueryParameter("action", "upload")
                 .addQueryParameter("device", deviceId())
                 .addQueryParameter("model", deviceName())
                 .addQueryParameter("ver", selfVersion())
                 .build()
-            val request = Request.Builder()
-                .url(url)
-                .post(payload.take(UPLOAD_MAX_FILE_BYTES).toRequestBody("application/octet-stream".toMediaType()))
-                .build()
-            val ok = runCatching {
-                client.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        f.delete()
-                        true
-                    } else {
-                        error("upload: ${f.name} → HTTP ${resp.code}")
-                        false
-                    }
+            return log.upload { bytes ->
+                val request = Request.Builder().url(url)
+                    .post(bytes.toRequestBody("application/octet-stream".toMediaType())).build()
+                logClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 422) throw IOException("HTTP ${resp.code}")
+                    resp.parseAs<LogReceipt>()
                 }
-            }.getOrDefault(false)
-            if (!ok) return false to "Не удалось отправить ${f.name}"
-            sent++
+            }
+        } catch (_: Exception) {
+            return "Не удалось подтвердить отправку. Неотправленные записи сохранены."
+        } finally {
+            uploading.set(false)
         }
-        return true to "Отправлено файлов: $sent"
     }
 
     // ============================== утилиты ==============================
@@ -286,7 +202,6 @@ internal object Diagnostics {
     fun pingAsync(mangas: Int, chapters: Int) {
         CoroutineScope(Dispatchers.IO).launch {
             runCatching {
-                val client = OkHttpClient()
                 val body = FormBody.Builder()
                     .add("action", "ping")
                     .add("device", deviceId())
@@ -295,37 +210,34 @@ internal object Diagnostics {
                     .add("mangas", mangas.toString())
                     .add("chapters", chapters.toString())
                     .build()
-                client.newCall(Request.Builder().url(LOG_SERVER).post(body).build()).execute().close()
+                logClient.newCall(Request.Builder().url(LOG_SERVER).post(body).build()).execute().close()
             }
         }
     }
 
-    /** Detailed network failure: DNS resolution, peer certs on TLS errors, exception chain. */
+    /** Detailed network failure: DNS resolution, available certificate path and exception chain. */
     fun failure(request: Request, error: Throwable? = null, note: String? = null) {
         val source = when {
             request.url.host.contains("exmanga") -> "exmanga"
-            request.url.host.contains("remanga") -> "remanga"
-            else -> ctxSource
+            request.url.host.contains("remanga") || request.url.isImageCdn -> "remanga"
+            else -> null
         }
         val msg = buildString {
             append(request.method).append(' ').append(request.url.forDiagnostics())
             runCatching {
                 InetAddress.getAllByName(request.url.host).joinToString { it.hostAddress ?: "?" }
             }.getOrNull()?.let { append("\nDNS: ").append(it) }
-            if (isTlsFailure(error)) {
-                probePeerCertificates(request.url.host)?.let {
-                    append("\nPEER CERTS: ").append(it)
-                }
-            }
             if (note != null) append("\n").append(note)
             var cause: Throwable? = error
             while (cause != null) {
                 append("\n").append(cause.javaClass.name).append(": ").append(cause.message)
                 cause = cause.cause
             }
+            certificateDetails(error)?.let { append("\nCERT PATH: ").append(it) }
         }
         val chapter = request.tag(ExLogChapter::class.java)
-        error(msg, if (chapter == null) source else "exmanga", chapter?.dir, chapter?.name)
+        val context = request.tag(TitleContext::class.java)
+        error(msg, if (chapter == null) source else "exmanga", chapter?.dir ?: context?.manga, chapter?.name ?: context?.chapter)
     }
 
     private fun showToast() {
@@ -342,48 +254,24 @@ internal object Diagnostics {
             }
         }
     }
+}
 
-    private fun isTlsFailure(error: Throwable?): Boolean {
-        var cause: Throwable? = error
-        while (cause != null) {
-            if (cause is SSLHandshakeException || cause is CertPathValidatorException) return true
-            cause = cause.cause
-        }
-        return false
-    }
-
-    /**
-     * One-shot diagnostic probe: completes the TLS handshake with validation disabled and records
-     * the certificate chain the peer actually presents. Never used for real source traffic.
-     */
-    private fun probePeerCertificates(host: String): String? = runCatching {
-        val trustAll = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
-            override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val context = SSLContext.getInstance("TLS")
-        context.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
-        val socket = context.socketFactory.createSocket() as SSLSocket
-        try {
-            socket.soTimeout = 10_000
-            socket.connect(InetSocketAddress(host, 443), 10_000)
-            socket.startHandshake()
-            socket.session.peerCertificates
-                .filterIsInstance<X509Certificate>()
-                .joinToString("\n") { cert ->
-                    "subject=\"${cert.subjectX500Principal.name}\"" +
-                        " issuer=\"${cert.issuerX500Principal.name}\"" +
-                        " notAfter=${cert.notAfter}"
-                }
-        } finally {
-            runCatching { socket.close() }
-        }
-    }.getOrNull()
+// Android may include the failed path in the original exception. Never reconnect for diagnostics.
+internal fun certificateDetails(error: Throwable?): String? {
+    val path = generateSequence(error) { it.cause }
+        .filterIsInstance<CertPathValidatorException>()
+        .firstNotNullOfOrNull { it.certPath } ?: return null
+    return path.certificates.filterIsInstance<X509Certificate>()
+        .joinToString("\n") { cert ->
+            "subject=\"${cert.subjectX500Principal.name}\"" +
+                " issuer=\"${cert.issuerX500Principal.name}\"" +
+                " notAfter=${cert.notAfter}"
+        }.ifEmpty { null }
 }
 
 internal enum class ExChapterAuthRequest { INITIAL, RECOVERY }
 internal class ExLogChapter(val dir: String, val name: String)
+internal class TitleContext(val manga: String? = null, val chapter: String? = null)
 internal object TitleLookup
 
 private fun HttpUrl.forDiagnostics(): HttpUrl {

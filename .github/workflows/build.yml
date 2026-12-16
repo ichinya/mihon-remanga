@@ -81,7 +81,7 @@ jobs:
           mkdir -p apk icon
           # keep old APKs: cached repo indexes on devices may still point at them
           cp "../$apk" "apk/$(basename "$apk")"
-          cp ../src/ru/remanga/res/mipmap-xxxhdpi/ic_launcher.png \
+          cp ../src/ru/remanga/res/drawable-xxxhdpi/remanga_logo.png \
             "icon/eu.kanade.tachiyomi.extension.ru.remanga.png"
           # Mihon's legacy path builds apkUrl as "$base/apk/$apk" — the field must hold the bare
           # filename, not a path with the apk/ prefix (prefixed name 404s the download).

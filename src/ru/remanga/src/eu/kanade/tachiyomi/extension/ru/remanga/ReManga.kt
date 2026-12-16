@@ -83,13 +83,23 @@ abstract class ReManga :
 
     private val useExManga get() = preferences.getBoolean(EX_PAID_PREF, true)
 
-    private val exPageCache by lazy { ExMangaPageCache(applicationContext.cacheDir.resolve("remanga-ex-pages")) }
+    private val exPageCache by lazy { ExMangaPageCache(applicationContext.cacheDir.resolve("remanga-ex-pages"), ::exCacheAccount) }
     private val exChapterLoader by lazy { ExMangaChapterLoader(exPageCache::isAvailable) }
     private class MissingTitle(val name: String, val id: Long?, val until: Long)
     private val missingTitles = LruCache<String, MissingTitle>(128)
     private val exLoginLock = Mutex()
     private val exAccountRevision = AtomicLong()
     private var lastRejectedLogin: RejectedLogin? = null
+
+    private val siteUrl by lazy { baseUrl.toHttpUrl() }
+
+    @Volatile
+    private var cachedExUrl: Pair<String, HttpUrl>? = null
+
+    private fun exApiUrl(): HttpUrl {
+        val domain = exMangaDomain
+        return cachedExUrl?.takeIf { it.first == domain }?.second ?: domain.toHttpUrl().also { cachedExUrl = domain to it }
+    }
 
     private val exMangaDomain: String
         get() = preferences.getString(EX_DOMAIN_PREF, DEFAULT_EX_DOMAIN)?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
@@ -162,7 +172,7 @@ abstract class ReManga :
         return try {
             val request = Request.Builder().url("$domain/auth/login").headers(exHeaders()).removeHeader("Authorization")
                 .post(ExLoginDto(email, password).toJsonRequestBody())
-                .tag(ExChapterAuthRequest::class.java, authRequest)
+                .tag(ExChapterAuthRequest::class.java, authRequest ?: ExChapterAuthRequest.INITIAL)
                 .tag(RequestTrace::class.java, trace)
                 .build()
             client.newCall(request).await().use { resp ->
@@ -187,11 +197,7 @@ abstract class ReManga :
                     val message = loginRejection(reason, "ExManga отклонила запрос входа.")
                     return ExLogin.Failed("$status, сервер отклонил вход ($reason).", message, credentialsRejected = reason == "invalid_credentials")
                 }
-                val value = when (val data = body.data) {
-                    is JsonObject -> data["token"] ?: data["accessToken"] ?: data["access_token"] ?: data["jwt"]
-                    else -> data
-                }
-                val token = (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                val token = authToken(body.data)
                 if (token.isNullOrBlank()) return ExLogin.Failed("$status, в ответе нет токена.", "В ответе ExManga нет токена для входа.")
                 if (!saveExToken(settings, token)) return ExLogin.Failed(ACCOUNT_CHANGED)
                 ExLogin.Authenticated
@@ -216,7 +222,7 @@ abstract class ReManga :
     /** Extracts the human-readable reason from an ExManga error body ("data" field), if present. */
     private fun exReason(resp: Response): String = runCatching {
         val data = resp.parseAs<ExAuthResponseDto>().data
-        (data as? JsonPrimitive)?.content ?: "HTTP ${resp.code}"
+        (data as? JsonPrimitive)?.contentOrNull ?: "HTTP ${resp.code}"
     }.getOrDefault("HTTP ${resp.code}")
 
     private fun HttpUrl.titleDir(storedKey: Boolean = false): String? {
@@ -231,7 +237,7 @@ abstract class ReManga :
         return dir?.takeIf { it.isNotBlank() && '/' !in it }
     }
 
-    private fun SManga.storedUrl(): HttpUrl = baseUrl.toHttpUrl().resolve(url)
+    private fun SManga.storedUrl(): HttpUrl = siteUrl.resolve(url)
         ?: throw IllegalArgumentException("Не удалось прочитать адрес тайтла ReManga.")
 
     // Bare catalogue keys are slugs, even when they look numeric.
@@ -242,7 +248,7 @@ abstract class ReManga :
     private suspend fun resolveLegacyTitle(id: Long, name: String): Pair<String, TitleContentDto>? {
         val prefKey = "legacy_title_dir_$id"
         knownDir(id)?.let { dir ->
-            val title = findTitle(dir)
+            val title = findTitle(dir, name)
             if (title?.id == id) return dir to title
             preferences.edit().remove(prefKey).apply()
         }
@@ -251,12 +257,19 @@ abstract class ReManga :
 
     private suspend fun searchMovedTitle(id: Long?, name: String, oldDir: String?): Pair<String, TitleContentDto>? {
         val slug = oldDir?.replaceFirst(DIR_DATE, "")
-        val slugQuery = slug.orEmpty().replace(Regex("[-_]+"), " ").trim()
-        val searchName = if (name.isBlank() && slug != null && oldDir != slug) findTitle(slug)?.displayName.orEmpty() else name
+        val slugQuery = slug.orEmpty().replace(SLUG_SEPARATOR, " ").trim()
+        val candidate = if (name.isBlank() && !slug.isNullOrBlank() && oldDir != slug) findTitle(slug, name.ifBlank { oldDir.orEmpty() }) else null
+        if (id != null && candidate?.id == id && slug != null) {
+            preferences.edit().putString("legacy_title_dir_$id", slug).apply()
+            return slug to candidate
+        }
+        val searchName = candidate?.displayName ?: name
+        var pagesLeft = MAX_RECOVERY_PAGES
         for (query in listOf(searchName.trim(), slugQuery).filter { it.isNotBlank() }.distinctBy { it.lowercase() }) {
             var page = 1
             do {
-                val results = searchTitles(page, query)
+                if (pagesLeft-- == 0) return null
+                val results = searchTitles(page, query, name.ifBlank { oldDir.orEmpty() })
                 val match = if (id != null) {
                     results.results.firstOrNull { it.id == id && it.dir.isNotBlank() && it.dir != oldDir }
                 } else {
@@ -267,7 +280,7 @@ abstract class ReManga :
                     candidates.singleOrNull()?.takeIf { it.dir != oldDir && (it.id ?: 0L) > 0 }
                 }
                 if (match != null) {
-                    val title = findTitle(match.dir)
+                    val title = if (match.dir == slug && candidate != null) candidate else findTitle(match.dir, name.ifBlank { oldDir.orEmpty() })
                     if (title != null && title.id == match.id) {
                         preferences.edit().putString("legacy_title_dir_${title.id}", match.dir).apply()
                         return match.dir to title
@@ -292,19 +305,16 @@ abstract class ReManga :
         .addGlobalSignR46TrustAnchor()
         .addInterceptor(DiagnosticsInterceptor)
         .addNetworkInterceptor(RequestTrace.networkInterceptor)
-        .addInterceptor(ImageCdnFallbackInterceptor)
+        .addInterceptor(ImageCdnFallbackInterceptor())
         .addInterceptor(ReMangaRecoveryInterceptor(baseUrl))
         .addInterceptor(HostBackoffInterceptor())
-        .limitSourceRequests { exMangaDomain.toHttpUrl().host }
+        .limitSourceRequests { exApiUrl().host }
         .also {
             Diagnostics.autoUploadEnabled = preferences.getBoolean(AUTO_UPLOAD_PREF, false)
-            // Пинг аналитики при первом обращении к источнику после запуска приложения.
-            CoroutineScope(Dispatchers.IO).launch {
-                Diagnostics.pingAsync(
-                    mangas = preferences.getStringSet(STAT_MANGA_PREF, emptySet())?.size ?: 0,
-                    chapters = preferences.getInt(STAT_CHAPTERS_PREF, 0),
-                )
-            }
+            Diagnostics.pingAsync(
+                mangas = preferences.getStringSet(STAT_MANGA_PREF, emptySet())?.size ?: 0,
+                chapters = preferences.getInt(STAT_CHAPTERS_PREF, 0),
+            )
         }
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -349,7 +359,7 @@ abstract class ReManga :
             setDefaultValue(DEFAULT_EX_DOMAIN)
             setOnPreferenceChangeListener { _, newValue ->
                 val url = (newValue as? String)?.trim()?.trimEnd('/') ?: return@setOnPreferenceChangeListener false
-                if (url.isNotEmpty() && url.toHttpUrlOrNull()?.isHttps != true) return@setOnPreferenceChangeListener false
+                if (url.isNotEmpty() && !validExApi(url)) return@setOnPreferenceChangeListener false
                 if (url.ifEmpty { DEFAULT_EX_DOMAIN } != exMangaDomain) resetLogin()
                 true
             }
@@ -400,7 +410,7 @@ abstract class ReManga :
             key = "exmanga_register",
             title = "Зарегистрироваться в ExManga",
             summary = "Создать аккаунт по указанным имени, email и паролю и войти в него",
-        ) { registerExAccount(screen.context, loginButton) }
+        ) { registerExAccount(screen.context, it, loginButton) }
 
         SwitchPreferenceCompat(screen.context).apply {
             key = AUTO_UPLOAD_PREF
@@ -435,7 +445,7 @@ abstract class ReManga :
     }
 
     private fun addDiagnosticsPreferences(screen: PreferenceScreen) = with(screen) {
-        actionPreference(
+        val lastError = actionPreference(
             key = "diagnostics_last_error",
             title = "Последняя ошибка",
             summary = Diagnostics.lastSummary() ?: "ошибок не зафиксировано",
@@ -454,7 +464,7 @@ abstract class ReManga :
         ) {
             Toast.makeText(context, "Отправка…", Toast.LENGTH_SHORT).show()
             CoroutineScope(Dispatchers.IO).launch {
-                val (ok, msg) = Diagnostics.uploadNow()
+                val msg = Diagnostics.uploadNow()
                 withContext(Dispatchers.Main) {
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
@@ -466,6 +476,7 @@ abstract class ReManga :
             summary = "Удаляет все сохранённые записи",
             action = {
                 Diagnostics.clear()
+                lastError?.summary = "ошибок не зафиксировано"
                 Toast.makeText(context, "Лог очищен", Toast.LENGTH_SHORT).show()
             },
         )
@@ -495,14 +506,21 @@ abstract class ReManga :
     }
 
     private fun shareLog(context: Context) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Remanga diagnostics log")
-            putExtra(Intent.EXTRA_TEXT, Diagnostics.exportTxt())
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching {
-            context.startActivity(Intent.createChooser(intent, "Лог диагностики Remanga"))
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                val text = withContext(Dispatchers.IO) { Diagnostics.exportTxt() }
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Remanga diagnostics log")
+                    putExtra(Intent.EXTRA_TEXT, text)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(Intent.createChooser(intent, "Лог диагностики Remanga"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(context, "Не удалось поделиться журналом.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -512,7 +530,7 @@ abstract class ReManga :
      * replicated here. The API answers with a JWT in `data` on success, or `success:false`
      * with the reason in `data`.
      */
-    private fun registerExAccount(context: Context, loginButton: Preference?) {
+    private fun registerExAccount(context: Context, button: Preference, loginButton: Preference?) {
         val name = preferences.getString(EX_NAME_PREF, null)?.trim().orEmpty()
         val settings = loginSettings()
         val (domain, email, password) = settings
@@ -524,32 +542,38 @@ abstract class ReManga :
             Toast.makeText(context, "Имя — до 12 символов, пароль — от 6 символов", Toast.LENGTH_LONG).show()
             return
         }
+        button.setEnabled(false)
         CoroutineScope(Dispatchers.IO).launch {
             val (ok, message) = runCatching {
-                client.post(
-                    "$domain/auth/register",
-                    exHeaders().newBuilder().removeAll("Authorization").build(),
-                    ExRegisterDto(name, email, password).toJsonRequestBody(),
-                    ensureSuccess = false,
-                ).use { resp ->
-                    if (!resp.isSuccessful) {
-                        false to exReason(resp)
-                    } else {
-                        val body = resp.parseAs<ExAuthResponseDto>()
-                        val token = (body.data as? JsonPrimitive)?.contentOrNull
-                        if (body.success == true && !token.isNullOrBlank()) {
-                            if (saveExToken(settings, token)) {
-                                true to "Аккаунт создан, вход выполнен"
-                            } else {
-                                false to ACCOUNT_CHANGED
-                            }
+                exLoginLock.withLock {
+                    if (settings != loginSettings()) return@withLock false to ACCOUNT_CHANGED
+                    client.post(
+                        "$domain/auth/register",
+                        exHeaders().newBuilder().removeAll("Authorization").build(),
+                        ExRegisterDto(name, email, password).toJsonRequestBody(),
+                        ensureSuccess = false,
+                    ).use { resp ->
+                        if (!resp.isSuccessful) {
+                            false to exReason(resp)
                         } else {
-                            false to "Ошибка: ${(body.data as? JsonPrimitive)?.content ?: "ответ сервера не распознан"}"
+                            val body = resp.parseAs<ExAuthResponseDto>()
+                            val token = authToken(body.data)
+                            if (body.success == true && !token.isNullOrBlank()) {
+                                if (saveExToken(settings, token)) {
+                                    lastRejectedLogin = null
+                                    true to "Аккаунт создан, вход выполнен"
+                                } else {
+                                    false to ACCOUNT_CHANGED
+                                }
+                            } else {
+                                false to "Ошибка: ${(body.data as? JsonPrimitive)?.contentOrNull ?: "ответ сервера не распознан"}"
+                            }
                         }
                     }
                 }
             }.getOrElse { e -> false to "Ошибка сети: ${e.message?.take(80)}" }
             withContext(Dispatchers.Main) {
+                button.setEnabled(true)
                 if (ok && settings == loginSettings()) loginButton?.summary = "Вход в ExManga выполнен"
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             }
@@ -593,17 +617,16 @@ abstract class ReManga :
         val (dir, title) = if (legacyId != null) {
             resolveLegacyTitle(legacyId, manga.title) ?: throw IOException("ReManga не нашла тайтл с прежним ID $legacyId. Поищите его по названию в WebView.")
         } else {
-            resolveStoredTitle(key, manga.title, chapters)
+            resolveStoredTitle(key, manga.title, chapters) ?: throw IOException(MISSING_TITLE)
         }
+        if (title.id > 0 && knownDir(title.id) != dir) preferences.edit().putString("legacy_title_dir_${title.id}", dir).apply()
         trackManga(dir)
-        val updatedManga = if (fetchDetails) title.toSManga(manga, baseUrl, showRating) else manga
-        Diagnostics.ctxManga = updatedManga.title
-        Diagnostics.ctxChapter = null
+        val updatedManga = if (fetchDetails) title.toSManga(manga, siteUrl, showRating) else manga
         val updatedChapters = if (fetchChapters) fetchChapters(title) else chapters
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
-    private suspend fun resolveStoredTitle(key: String, name: String, chapters: List<SChapter>): Pair<String, TitleContentDto> {
+    private suspend fun resolveStoredTitle(key: String, name: String, chapters: List<SChapter>, lookup: Boolean = false): Pair<String, TitleContentDto>? {
         val idKey = "title_id_$key"
         val rememberedId = preferences.getLong(idKey, 0L).takeIf { it > 0 }
         val id = rememberedId ?: chapters.asSequence()
@@ -611,21 +634,22 @@ abstract class ReManga :
             .distinct().take(2).toList().singleOrNull()?.takeIf { it > 0 }
         val mapped = id?.let(::knownDir)?.takeIf { it != key }
         if (mapped != null) {
-            val title = findTitle(mapped)
+            val title = findTitle(mapped, name)
             if (title != null && title.id == id) {
                 if (rememberedId == null) preferences.edit().putLong(idKey, title.id).apply()
                 return mapped to title
             }
             preferences.edit().remove("legacy_title_dir_$id").apply()
         }
-        if (recentMiss(key)?.let { it.id == id && it.name == name } == true) throw IOException(MISSING_TITLE)
-        val title = findTitle(key)
+        if (recentMiss(key)?.let { it.id == id && it.name == name } == true) return null
+        val title = findTitle(key, name)
         if (title != null && (id == null || title.id == id)) {
             if (title.id > 0 && rememberedId != title.id) preferences.edit().putLong(idKey, title.id).apply()
             return key to title
         }
         val resolved = searchMovedTitle(id, name, key)
         if (resolved == null) {
+            if (lookup) return null
             if (title != null) throw IOException("По этому адресу теперь другой тайтл. Найдите исходный тайтл по названию и воспользуйтесь миграцией в Mihon.")
             throw missingTitle(key, name, id)
         }
@@ -644,9 +668,9 @@ abstract class ReManga :
         return IOException(MISSING_TITLE)
     }
 
-    private suspend fun findTitle(dir: String): TitleContentDto? {
+    private suspend fun findTitle(dir: String, name: String): TitleContentDto? {
         if (recentMiss(dir) != null) return null
-        return apiGet(titleApiUrl(dir), allowNotFound = true).use { response ->
+        return apiGet(titleApiUrl(dir), allowNotFound = true, context = TitleContext(name.ifBlank { dir })).use { response ->
             if (response.code == 404) {
                 null
             } else {
@@ -656,17 +680,17 @@ abstract class ReManga :
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
-        if (url.host != baseUrl.toHttpUrl().host && url.host != "www.remanga.org" && url.host != API_URL.toHttpUrl().host) return null
+        if (url.host != siteUrl.host && url.host != "www.remanga.org" && url.host != API_URL.toHttpUrl().host) return null
         val key = url.titleDir() ?: return null
         val legacyId = url.legacyId(key)
         val (dir, title) = if (legacyId == null) {
-            resolveStoredTitle(key, "", emptyList())
+            resolveStoredTitle(key, "", emptyList(), lookup = true) ?: return null
         } else {
             resolveLegacyTitle(legacyId, "") ?: return null
         }
         if (!title.hasData) return null
         val manga = SManga.create().apply { this.url = if (legacyId == null) key else dir }
-        return title.toSManga(manga, baseUrl, showRating)
+        return title.toSManga(manga, siteUrl, showRating)
     }
 
     override fun getMangaUrl(manga: SManga): String {
@@ -680,13 +704,35 @@ abstract class ReManga :
                 knownDir(preferences.getLong("title_id_$it", 0L)) ?: it.takeIf { dir -> recentMiss(dir) == null }
             }
         }
-        val url = baseUrl.toHttpUrl().newBuilder()
+        val url = siteUrl.newBuilder()
         if (dir == null) return url.addPathSegment("search").addQueryParameter("query", manga.title).build().toString()
         return url.addPathSegment("manga").addPathSegment(dir).addPathSegment("main").build().toString()
     }
 
+    private fun chapterDir(url: String): String? {
+        val titleId = SAVED_CHAPTER.matchEntire(url)?.groupValues?.get(1)?.toLongOrNull()
+        if (titleId != null) return knownDir(titleId)
+        val parsed = siteUrl.resolve(url) ?: return null
+        val exId = parsed.queryParameter("id")?.toLongOrNull()
+        if (exId != null) return knownDir(preferences.getLong("ex_title_$exId", 0))
+        return parsed.titleDir()
+    }
+
+    override fun getChapterUrl(chapter: SChapter): String {
+        val url = chapter.url
+        val parsed = siteUrl.resolve(url)
+        val exId = parsed?.queryParameter("id")?.toLongOrNull()
+        val id = if (exId != null) {
+            preferences.getLong("ex_web_chapter_$exId", exId).toString()
+        } else {
+            chapterChapterId(url) ?: parsed?.queryParameter("chapter")
+        }
+        val dir = chapterDir(url)
+        if (dir == null || id?.toLongOrNull() == null) return baseUrl
+        return siteUrl.newBuilder().addPathSegment("manga").addPathSegment(dir).addPathSegment(id).build().toString()
+    }
+
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        Diagnostics.ctxChapter = chapter.name
         preferences.edit().putInt(STAT_CHAPTERS_PREF, preferences.getInt(STAT_CHAPTERS_PREF, 0) + 1).apply()
         if (chapter.scanlator == "exmanga") {
             val exId = "$exMangaDomain${chapter.url}".toHttpUrlOrNull()?.queryParameter("id")
@@ -698,20 +744,21 @@ abstract class ReManga :
         } else {
             chapterChapterId(chapter.url)
         } ?: return emptyList()
-        val response = apiGet(chapterApiUrl(chapterId).toHttpUrl())
+        val dir = chapterDir(chapter.url)
+        val response = apiGet(chapterApiUrl(chapterId).toHttpUrl(), context = TitleContext(dir, chapter.name))
         val detail = response.use { it.parseAs<ChapterDetailDto>() }
-        val serverBase = (detail.server?.link ?: "$baseUrl/").trimEnd('/')
+        val serverBase = detail.server?.link?.let { siteUrl.resolve(it.trimEnd('/') + "/") } ?: siteUrl
         val servers = listOfNotNull(detail.server?.link, detail.server?.fallbackLink)
             .mapNotNull { it.toHttpUrlOrNull() }.filter { it.isImageCdn && it.encodedPath == "/" }.distinctBy { it.host }
         val pages = detail.pages
             .flatten()
             .sortedBy { it.id }
             .mapIndexed { index, page ->
-                val link = page.link.takeIf { it.startsWith("http") }
-                    ?: (serverBase + "/" + page.link.trimStart('/'))
-                val host = link.toHttpUrlOrNull()?.host
+                val link = serverBase.resolve(page.link)?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
+                    ?: throw IOException("Некорректный адрес страницы ReManga.")
+                val host = link.host
                 val alternate = if (servers.size == 2 && servers.any { it.host == host }) servers.first { it.host != host } else null
-                Page(index, url = alternate?.toString().orEmpty(), imageUrl = link)
+                Page(index, url = alternate?.toString().orEmpty(), imageUrl = link.toString())
             }
         if (pages.isEmpty()) {
             throw Exception("Содержимое главы пока недоступно на сервере remanga")
@@ -719,11 +766,24 @@ abstract class ReManga :
         return pages
     }
 
+    private fun exCacheAccount(): String {
+        val token = preferences.getString(EX_TOKEN_PREF, null)
+        val email = preferences.getString(EX_EMAIL_PREF, null)?.trim()
+        return when {
+            token.isNullOrBlank() -> "guest"
+            !email.isNullOrBlank() -> "$exMangaDomain/account/$email"
+            else -> "$exMangaDomain/token/$token"
+        }
+    }
+
     private suspend fun fetchExPages(exId: String, chapterName: String): List<Page> {
         val url = "$exMangaDomain/chapter".toHttpUrl().newBuilder().addQueryParameter("id", exId).build()
-        val pages = exChapterLoader.load(url, { "${exAccountRevision.get()}:${preferences.getString(EX_TOKEN_PREF, null).orEmpty()}" }) {
-            downloadExPages(url, chapterName)
+        val revision = exAccountRevision.get()
+        val pages = exChapterLoader.load(url, { "${exAccountRevision.get()}:${exCacheAccount()}" }) {
+            if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
+            downloadExPages(url, chapterName, revision)
         }
+        if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
         return pages.mapIndexed { index, link ->
             Page(index, url = "/chapter?id=$exId", imageUrl = link.toString())
         }
@@ -742,7 +802,7 @@ abstract class ReManga :
         exAccountRevision.incrementAndGet()
     }
 
-    private suspend fun downloadExPages(url: HttpUrl, chapterName: String): List<HttpUrl> {
+    private suspend fun downloadExPages(url: HttpUrl, chapterName: String, revision: Long): List<HttpUrl> {
         val response = requestExChapter(url, chapterName)
         if (!response.isSuccessful) {
             val code = response.code
@@ -767,7 +827,9 @@ abstract class ReManga :
             it.pathSegments.takeIf { parts -> parts.size == 4 && parts.first() == "storage" }?.get(1)
         }.orEmpty()
         val logChapter = ExLogChapter(storageDir, chapterName)
-        return exPageCache.preload(links, preferences.getString(EX_TOKEN_PREF, null).orEmpty()) { link ->
+        if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
+        return exPageCache.preload(links, url.toString()) { link ->
+            if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
             client.newCall(exImageRequest(link, logChapter)).await()
         }
     }
@@ -854,22 +916,23 @@ abstract class ReManga :
                 .apply(params)
                 .build(),
         ).parseAs<CatalogDto>()
-        val mangas = dto.results.mapNotNull { it.toSManga(baseUrl) }
+        val mangas = dto.results.map { it.toSManga(siteUrl) }
         return MangasPage(mangas, dto.hasNextPage())
     }
 
     private suspend fun fetchSearchList(page: Int, query: String): MangasPage {
         val dto = searchTitles(page, query)
-        val mangas = dto.results.mapNotNull { it.toSManga(baseUrl) }
+        val mangas = dto.results.map { it.toSManga(siteUrl) }
         return MangasPage(mangas, dto.hasNextPage())
     }
 
-    private suspend fun searchTitles(page: Int, query: String): SearchDto = apiGet(
+    private suspend fun searchTitles(page: Int, query: String, title: String? = null): SearchDto = apiGet(
         "$API_URL/v2/search/".toHttpUrl().newBuilder()
             .addQueryParameter("query", query)
             .addQueryParameter("page", page.toString())
             .addQueryParameter("count", PAGE_SIZE.toString())
             .build(),
+        context = title?.let { TitleContext(it) },
     ).parseAs<SearchDto>()
 
     private suspend fun fetchChapters(title: TitleContentDto): List<SChapter> {
@@ -890,11 +953,13 @@ abstract class ReManga :
             emptyList()
         }
 
+        val index = ExChapterIndex(exChapters)
+        val editor = preferences.edit()
         val chapters = mutableListOf<SChapter>()
         for (branch in title.branches) {
             var page = 1
             while (true) {
-                val dto = apiGet(chaptersApiUrl(branch.id, page)).parseAs<ChaptersDto>()
+                val dto = apiGet(chaptersApiUrl(branch.id, page), context = TitleContext(title.displayName)).parseAs<ChaptersDto>()
                 val items = dto.results
                 if (items.isEmpty()) break
                 chapters += items.mapNotNull { item ->
@@ -903,39 +968,55 @@ abstract class ReManga :
                         title.id,
                         showFreeDate,
                         branch.publisherName(),
-                        exChapters,
-                    )
+                        index,
+                    ).also { chapter ->
+                        if (chapter.scanlator == "exmanga") {
+                            val exId = chapter.url.substringAfter("id=").toLong()
+                            if (preferences.getLong("ex_title_$exId", 0) != title.id) editor.putLong("ex_title_$exId", title.id)
+                            if (preferences.getLong("ex_web_chapter_$exId", exId) != item.id) editor.putLong("ex_web_chapter_$exId", item.id)
+                        }
+                    }
                 }
                 if (!dto.hasNextPage()) break
                 page++
             }
         }
+        editor.apply()
         return chapters
     }
 
     private suspend fun fetchExHistory(domain: String, titleId: Long): List<ExChapterDto> {
-        ensureExToken()
+        val revision = exAccountRevision.get()
         val url = "$domain/manga/history?id=$titleId"
-        var response = client.get(url, exHeaders(), ensureSuccess = false)
-        val rejected = response.request.header("Authorization")
-        if (response.code == 401 && rejected != null) {
-            response.close()
-            if (ensureExToken(rejected) is ExLogin.Failed) return emptyList()
-            response = client.get(url, exHeaders(), ensureSuccess = false)
+        suspend fun request(): Response? {
+            val headers = exHeaders()
+            if (headers["Authorization"] == null || revision != exAccountRevision.get() || domain != exMangaDomain) return null
+            return client.get(url, headers, cacheControl = CacheControl.FORCE_NETWORK, ensureSuccess = false)
         }
-        return response.use { if (it.isSuccessful) it.parseAs<ExWrapperDto<List<ExChapterDto>>>().data else emptyList() }
+        if (ensureExToken() is ExLogin.Failed) return emptyList()
+        var response = request() ?: return emptyList()
+        if (response.code == 401) {
+            val rejected = response.request.header("Authorization")
+            response.close()
+            if (revision != exAccountRevision.get() || ensureExToken(rejected) is ExLogin.Failed) return emptyList()
+            response = request() ?: return emptyList()
+        }
+        return response.use {
+            if (it.isSuccessful && revision == exAccountRevision.get()) it.parseAs<ExWrapperDto<List<ExChapterDto>>>().data else emptyList()
+        }
     }
 
     /** Extracts the trailing chapter id from "/manga/{titleId}ch{chapterId}". */
     private fun chapterChapterId(url: String): String? {
-        val m = Regex("ch(\\d+)$").find(url) ?: return null
+        val m = CHAPTER_ID.find(url) ?: return null
         return m.groupValues[1]
     }
 
-    private suspend fun apiGet(url: HttpUrl, allowNotFound: Boolean = false): Response {
-        val response = if (allowNotFound) {
+    private suspend fun apiGet(url: HttpUrl, allowNotFound: Boolean = false, context: TitleContext? = null): Response {
+        val response = if (allowNotFound || context != null) {
             val request = Request.Builder().url(url).headers(headers).cacheControl(DEFAULT_CACHE_CONTROL)
-                .tag(TitleLookup::class.java, TitleLookup).build()
+                .tag(TitleLookup::class.java, TitleLookup.takeIf { allowNotFound })
+                .tag(TitleContext::class.java, context).build()
             client.newCall(request).await()
         } else {
             client.get(url, ensureSuccess = false)
@@ -965,13 +1046,10 @@ abstract class ReManga :
 
     private fun chapterApiUrl(chapterId: String): String = "$API_URL/v2/titles/chapters/$chapterId/"
 
-    private fun String.toAbsoluteUrl(): String = when {
-        startsWith("http://") || startsWith("https://") -> this
-        startsWith("/") -> baseUrl + this
-        else -> "$baseUrl/$this"
-    }
-
     private companion object {
+        const val MAX_RECOVERY_PAGES = 5
+        val SLUG_SEPARATOR = Regex("[-_]+")
+        val CHAPTER_ID = Regex("""ch(\d+)$""")
         const val MISSING_TITLE = "ReManga не нашла тайтл по сохранённому адресу. Поищите его по названию. Если найдёте новую карточку, перенесите прогресс через миграцию в Mihon."
         val SAVED_CHAPTER = Regex("""/manga/(\d+)ch\d+""")
         val DIR_DATE = Regex("""^<\d{2}\.\d{2}\.\d{4}>""")
@@ -1012,7 +1090,7 @@ abstract class ReManga :
         if (exPageCache.isAvailable(url)) return Request.Builder().url(url).build()
 
         // Mihon can restore an older page list without calling getPageList again.
-        val id = exMangaDomain.toHttpUrl().resolve(page.url)?.queryParameter("id")
+        val id = exApiUrl().resolve(page.url)?.queryParameter("id")
             ?: url.pathSegments.takeIf { it.size == 4 && it.first() == "storage" }?.get(2)?.toLongOrNull()?.toString()
         if (id == null) {
             if (url.isExMangaBanner) throw IOException("В Mihon сохранён старый список страниц ExManga. Очистите кэш глав в Mihon и откройте главу заново.")
@@ -1035,7 +1113,7 @@ abstract class ReManga :
     }
 
     private fun HttpUrl.isExMangaOrigin(): Boolean {
-        val api = exMangaDomain.toHttpUrl()
+        val api = exApiUrl()
         return scheme == api.scheme && host == api.host && port == api.port
     }
 
@@ -1058,4 +1136,14 @@ abstract class ReManga :
         }
         return request.build()
     }
+}
+
+internal fun validExApi(value: String): Boolean {
+    val url = value.toHttpUrlOrNull() ?: return false
+    return url.isHttps && url.username.isEmpty() && url.password.isEmpty() && url.query == null && url.fragment == null
+}
+
+internal fun authToken(data: JsonElement?): String? {
+    val value = if (data is JsonObject) data["token"] ?: data["accessToken"] ?: data["access_token"] ?: data["jwt"] else data
+    return (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 }

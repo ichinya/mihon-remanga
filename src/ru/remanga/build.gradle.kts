@@ -1,4 +1,5 @@
 import io.github.keiyoushi.gradle.api.ContentWarning
+import io.github.keiyoushi.gradle.tasks.GenerateManifestTask
 
 plugins {
     alias(kei.plugins.extension)
@@ -25,9 +26,29 @@ keiyoushi {
     }
 }
 
+tasks.withType<GenerateManifestTask>().configureEach {
+    dataExtractionRules.set("data_extraction_rules")
+}
+
+dependencies {
+    testImplementation(libs.bundles.common)
+    testImplementation(libs.tachiyomi.lib.v16)
+    testImplementation(libs.junit)
+}
+
 android {
+    // The extension plugin compiles everything under src/ into the APK.
+    sourceSets.named("test") {
+        kotlin.directories.add("test")
+    }
+
     defaultConfig {
         // Use the final version code, including the CI run number in release builds.
         buildConfigField("String", "EXT_VERSION", "\"1.6.\" + ${keiyoushi.versionCode.get()}")
     }
+}
+
+// Source codegen requires @Source and applies only to the extension itself.
+tasks.matching { it.name == "kspDebugUnitTestKotlin" }.configureEach {
+    enabled = false
 }

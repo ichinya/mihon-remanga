@@ -8,6 +8,7 @@ import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 
@@ -28,6 +29,10 @@ abstract class GenerateManifestTask : DefaultTask() {
     @get:Input
     abstract val extensionLib: Property<String>
 
+    @get:Input
+    @get:Optional
+    abstract val dataExtractionRules: Property<String>
+
     @get:OutputFile
     abstract val outputFile: RegularFileProperty
 
@@ -37,6 +42,10 @@ abstract class GenerateManifestTask : DefaultTask() {
         val name = extensionName.get().escapeXml()
         val lib = extensionLib.get()
         val cw = contentWarning.get()
+        val backupRules = dataExtractionRules.orNull?.let {
+            "\n        android:fullBackupContent=\"false\"" +
+                "\n        android:dataExtractionRules=\"@xml/${it.escapeXml()}\""
+        }.orEmpty()
         val nsfw = if (cw == ContentWarning.SAFE) "0" else "1"
         val cwValue = when (cw) {
             ContentWarning.SAFE -> "0"
@@ -48,7 +57,7 @@ abstract class GenerateManifestTask : DefaultTask() {
 
         val intentFilters = filterList.joinToString("\n") { f ->
             buildString {
-                appendLine("            <intent-filter>")
+                appendLine("            <intent-filter android:autoVerify=\"false\">")
                 appendLine("                <action android:name=\"android.intent.action.VIEW\" />")
                 appendLine("                <category android:name=\"android.intent.category.DEFAULT\" />")
                 appendLine("                <category android:name=\"android.intent.category.BROWSABLE\" />")
@@ -82,7 +91,7 @@ abstract class GenerateManifestTask : DefaultTask() {
             |<manifest xmlns:android="http://schemas.android.com/apk/res/android">
             |    <uses-feature android:name="tachiyomi.extension" />
             |    <application
-            |        android:allowBackup="false"
+            |        android:allowBackup="false"$backupRules
             |        android:icon="@mipmap/ic_launcher"
             |        android:label="Tachiyomi: $name">
             |        <meta-data android:name="tachiyomix.name" android:value="$name" />

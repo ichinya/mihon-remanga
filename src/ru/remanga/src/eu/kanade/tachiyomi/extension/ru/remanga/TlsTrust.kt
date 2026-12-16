@@ -4,9 +4,7 @@ import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.security.KeyStore
 import java.security.MessageDigest
-import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
-import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -24,61 +22,35 @@ private const val R46_DER_BASE64 =
 // SHA-256 of the DER above, verified against both AOSP and the Mozilla CA bundle.
 private const val R46_SHA256 = "4fa3126d8d3a11d1c4855a4f807cbad6cf919d3a5a88b03bea2c6372d93c40c9"
 
-/**
- * Extends this client's trust anchors with GlobalSign Root R46 while keeping full certificate
- * validation: the default system trust manager is tried first, the bundled-root manager only
- * as a fallback path. Hostname verification and every other TLS check stay untouched.
- */
 internal fun OkHttpClient.Builder.addGlobalSignR46TrustAnchor(): OkHttpClient.Builder {
-    val anchor = runCatching {
-        val cert = CertificateFactory.getInstance("X.509").generateCertificate(
-            ByteArrayInputStream(Base64.getDecoder().decode(R46_DER_BASE64)),
-        ) as X509Certificate
-        val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-            .joinToString("") { "%02x".format(it) }
-        check(digest == R46_SHA256) { "unexpected fingerprint: $digest" }
-        cert
-    }.getOrNull()
+    val system = trustManagerFor(null)
+    val manager = withGlobalSignR46(system)
+    if (manager === system) return this
 
-    if (anchor == null) return this
+    // JSSE and OkHttp must use the same platform validator.
+    val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(manager), null) }
+    return sslSocketFactory(context.socketFactory, manager)
+}
 
-    val systemTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        .apply { init(null as KeyStore?) }
-    val fallbackTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-        .apply {
-            init(
-                KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-                    load(null, null)
-                    setCertificateEntry("globalsign_root_r46", anchor)
-                },
-            )
-        }
-    val systemTm = systemTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    val fallbackTm = fallbackTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    val compositeTm = object : X509TrustManager {
-        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
-            try {
-                systemTm.checkClientTrusted(chain, authType)
-            } catch (e: CertificateException) {
-                fallbackTm.checkClientTrusted(chain, authType)
-            }
-        }
+private fun trustManagerFor(store: KeyStore?): X509TrustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+    init(store)
+}.trustManagers.filterIsInstance<X509TrustManager>().single()
 
-        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-            try {
-                systemTm.checkServerTrusted(chain, authType)
-            } catch (e: CertificateException) {
-                fallbackTm.checkServerTrusted(chain, authType)
-            }
-        }
+// Keep the host client's TLS configuration on devices which already trust R46.
+// On older devices the platform still performs all chain validation, with one extra root.
+internal fun withGlobalSignR46(system: X509TrustManager): X509TrustManager {
+    val roots = system.acceptedIssuers
+    if (roots.isEmpty()) return system
+    val der = Base64.getDecoder().decode(R46_DER_BASE64)
+    val fingerprint = MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
+    if (fingerprint != R46_SHA256) return system
+    val anchor = CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(der))
+    if (roots.any { it == anchor }) return system
 
-        override fun getAcceptedIssuers(): Array<X509Certificate> = systemTm.acceptedIssuers + fallbackTm.acceptedIssuers
+    val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+        load(null, null)
+        roots.forEachIndexed { index, root -> setCertificateEntry("system_$index", root) }
+        setCertificateEntry("globalsign_root_r46", anchor)
     }
-
-    // The SSLContext must be initialized WITH the composite trust manager: the JSSE socket
-    // performs the actual trust validation during startHandshake(), so a context created with
-    // null trust managers would validate against the system store only and reject the chain
-    // before OkHttp ever consults compositeTm.
-    val sslContext = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(compositeTm), null) }
-    return sslSocketFactory(sslContext.socketFactory, compositeTm)
+    return trustManagerFor(store)
 }

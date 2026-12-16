@@ -47,8 +47,9 @@ https://ichinya.github.io/mihon-remanga/index.min.json
 
 ## Версионирование
 
-Версия считается автоматически: `versionCode = 117 + номер сборки` (номер растёт
-с каждым push в `main`), versionName — `1.6.N`. Каждая сборка:
+GitHub Actions публикует версию `1.6.N` при пуше в `main`. Для расчёта `N` к
+базовому `versionCode` из [build.gradle.kts](src/ru/remanga/build.gradle.kts)
+прибавляется номер запуска сборки. Каждая сборка:
 
 1. собирает release-APK (`:src:ru:remanga:assembleRelease`),
 2. публикует релиз `v1.6.N` с двумя файлами (версионированный APK и `Remanga.apk`),
@@ -75,7 +76,7 @@ https://ichinya.github.io/mihon-remanga/index.min.json
 
 ```bash
 ./gradlew :src:ru:remanga:assembleRelease
-# → src/ru/remanga/build/outputs/apk/release/tachiyomi-ru.remanga-v1.6.117.apk
+# → src/ru/remanga/build/outputs/apk/release/tachiyomi-ru.remanga-v1.6.179.apk
 ```
 
 ## Известные ограничения

@@ -9,12 +9,13 @@ import okhttp3.Request
 import okhttp3.Response
 import java.net.SocketException
 
-internal class ReMangaRecoveryInterceptor(private val baseUrl: String) : Interceptor {
+internal class ReMangaRecoveryInterceptor(baseUrl: String) : Interceptor {
+    private val site = baseUrl.toHttpUrl()
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         if (request.method != "GET") return chain.proceed(request)
         val url = request.url
-        val site = baseUrl.toHttpUrl()
         val parts = url.pathSegments
         val cover = url.isHttps && url.port == 443 && url.host in setOf(site.host, "api.remanga.org") &&
             parts.size == 4 && parts[0] == "media" && parts[1] == "titles" && parts[2].isNotBlank()
@@ -49,7 +50,7 @@ internal class ReMangaRecoveryInterceptor(private val baseUrl: String) : Interce
             return missing
         }
         val current = try {
-            metadata.parseAs<TitleContentDto>().coverUrl(baseUrl)
+            metadata.parseAs<TitleContentDto>().coverUrl(site)
         } catch (_: SerializationException) {
             null
         }

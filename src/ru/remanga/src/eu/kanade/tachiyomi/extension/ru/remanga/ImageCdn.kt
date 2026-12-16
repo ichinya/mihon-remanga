@@ -3,8 +3,13 @@ package eu.kanade.tachiyomi.extension.ru.remanga
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Response
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 internal val HttpUrl.isImageCdn: Boolean
     get() = isHttps && port == 443 && username.isEmpty() && password.isEmpty() &&
@@ -12,7 +17,9 @@ internal val HttpUrl.isImageCdn: Boolean
 
 internal class ImageMirror(val host: String)
 
-internal object ImageCdnFallbackInterceptor : Interceptor {
+internal class ImageCdnFallbackInterceptor : Interceptor {
+    private val preferMirrorUntil = ConcurrentHashMap<String, Long>()
+
     // Mihon can restore page lists saved before the extension recorded the two chapter servers.
     private val savedPageMirrors = mapOf(
         "img.reimg.org" to "img-reserve.reimg2.org",
@@ -30,19 +37,32 @@ internal object ImageCdnFallbackInterceptor : Interceptor {
         } else {
             chain
         }
-        try {
-            val response = imageChain.proceed(request)
-            if (mirror == null || url.host != "img.reimg.org" || response.code !in listOf(403, 429) ||
-                response.header("Retry-After") != null || chain.call().isCanceled()
-            ) {
-                return response
-            }
-            response.close()
-        } catch (e: SocketTimeoutException) {
-            if (mirror == null || chain.call().isCanceled()) throw e
-        }
+        if (mirror == null) return imageChain.proceed(request)
         val retry = request.newBuilder().url(url.newBuilder().host(mirror).build())
             .removeHeader("Authorization").removeHeader("Cookie").removeHeader("Host").build()
-        return imageChain.proceed(retry)
+        val useMirror = preferMirrorUntil[url.host]?.let { it > System.nanoTime() } == true
+        try {
+            val response = imageChain.proceed(if (useMirror) retry else request)
+            val canSwitch = if (useMirror) {
+                response.code in listOf(403, 404, 408, 429) || response.code in 500..599
+            } else {
+                url.host == "img.reimg.org" && response.code in listOf(403, 429)
+            }
+            if (!canSwitch || response.header("Retry-After") != null || chain.call().isCanceled()) return response
+            response.close()
+        } catch (e: IOException) {
+            if (chain.call().isCanceled() || e is RetryLaterException || e is SSLException || e is ProtocolException ||
+                (e is InterruptedIOException && e !is SocketTimeoutException)
+            ) {
+                throw e
+            }
+        }
+        if (useMirror) {
+            preferMirrorUntil.remove(url.host)
+            return imageChain.proceed(request)
+        }
+        return imageChain.proceed(retry).also {
+            if (it.isSuccessful) preferMirrorUntil[url.host] = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+        }
     }
 }

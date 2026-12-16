@@ -10,13 +10,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -48,9 +45,10 @@ class SearchMetaDto(
 
 internal fun hasNext(next: JsonPrimitive?): Boolean {
     next ?: return false
+    next.booleanOrNull?.let { return it }
     next.longOrNull?.let { return it > 0 }
     val s = next.contentOrNull ?: return false
-    return s.isNotEmpty() && s != "null"
+    return s.isNotBlank() && s != "null"
 }
 
 @Serializable
@@ -61,7 +59,7 @@ class CatalogItemDto(
     @SerialName("secondary_name") private val secondaryName: String? = null,
     private val cover: CoverDto? = null,
 ) {
-    fun toSManga(baseUrl: String): SManga = SManga.create().apply {
+    fun toSManga(baseUrl: HttpUrl): SManga = SManga.create().apply {
         url = dir
         title = mainName ?: secondaryName ?: dir
         thumbnail_url = cover?.url(baseUrl)?.toString()
@@ -72,7 +70,7 @@ class CatalogItemDto(
 class CoverDto(
     val high: String? = null,
 ) {
-    fun url(baseUrl: String): HttpUrl? = high?.takeIf { it.isNotBlank() }?.let { baseUrl.toHttpUrl().resolve(it) }
+    fun url(baseUrl: HttpUrl): HttpUrl? = high?.takeIf { it.isNotBlank() }?.let { baseUrl.resolve(it) }
 }
 
 // v2 title details are a flat object resolved by DIR (numeric ids are not accepted).
@@ -99,12 +97,12 @@ class TitleContentDto(
     internal val displayName: String?
         get() = mainName ?: secondaryName
 
-    internal fun coverUrl(baseUrl: String): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
+    internal fun coverUrl(baseUrl: HttpUrl): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
 
-    fun toSManga(manga: SManga, baseUrl: String, showRating: Boolean): SManga = manga.apply {
+    fun toSManga(manga: SManga, baseUrl: HttpUrl, showRating: Boolean): SManga = manga.apply {
         title = displayName ?: this.title
         thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
-        val text = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).text() }
+        val text = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl.toString()).text() }
         val rating = avgRating?.contentOrNull?.toDoubleOrNull()?.takeIf { showRating && it > 0 && it <= 10 }
         description = if (rating == null) {
             text
@@ -124,23 +122,12 @@ class TitleContentDto(
     }
 }
 
-private fun extractCreators(el: JsonElement?): Pair<String, String> {
-    when (el) {
-        is JsonArray -> {
-            val names = el.mapNotNull { (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull }
-                .filter { it.isNotBlank() }
-                .distinct()
-            return names.joinToString() to ""
-        }
-        is JsonObject -> {
-            fun role(key: String): List<String> = el[key]?.jsonArray?.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }
-                .orEmpty()
-                .filter { it.isNotBlank() }
-                .distinct()
-            return role("1").joinToString() to role("2").joinToString()
-        }
-        else -> return "" to ""
-    }
+internal fun extractCreators(el: JsonElement?): Pair<String, String> {
+    fun names(items: JsonElement?) = (items as? JsonArray).orEmpty().mapNotNull { item ->
+        val name = (item as? JsonObject)?.get("name") as? JsonPrimitive
+        name?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+    }.distinct().joinToString()
+    return if (el is JsonObject) names(el["1"]) to names(el["2"]) else names(el) to ""
 }
 
 @Serializable
@@ -176,7 +163,7 @@ class ChaptersDto(
 
 @Serializable
 class ChapterItemDto(
-    private val id: Long,
+    internal val id: Long,
     private val tome: Int? = null,
     private val chapter: String? = null,
     private val name: String? = null,
@@ -189,20 +176,17 @@ class ChapterItemDto(
     val isLocked: Boolean
         get() = isPaid == true && !isBought
 
-    internal val rawUploadDate: String?
-        get() = uploadDate
-
     fun toSChapter(
         titleId: Long,
         showFreeDate: Boolean,
         branchPublisher: String?,
-        exChapters: List<ExChapterDto>,
+        exChapters: ExChapterIndex,
     ): SChapter = SChapter.create().apply {
         // Some chapter lists omit is_paid. Preserve the existing source choice in that case.
         val exMatch = if (isPaid == false || isBought) {
             null
         } else {
-            exChapters.firstOrNull { ex -> ex.id == id || (ex.tome == tome && ex.chapter == chapter) }
+            exChapters.match(id, tome, chapter)
         }
 
         val chapterTitle = buildString {
@@ -216,7 +200,7 @@ class ChapterItemDto(
             }
         }
         name = if (isLocked && exMatch == null) "$NO_EX_ICON$chapterTitle" else chapterTitle
-        chapter_number = chapter?.toFloatOrNull() ?: 0f
+        chapter_number = chapter?.toFloatOrNull()?.takeIf { it.isFinite() } ?: -1f
         scanlator = if (exMatch != null) {
             "exmanga"
         } else {
@@ -266,6 +250,15 @@ class ExChapterDto(
     val tome: Int = 0,
     val chapter: String = "",
 )
+
+class ExChapterIndex(chapters: List<ExChapterDto>) {
+    private val byId = chapters.associateBy { it.id }
+    private val byNumber = chapters.filter { it.chapter.isNotBlank() }
+        .groupBy { it.tome to it.chapter }.mapValues { it.value.singleOrNull() }
+
+    fun match(id: Long, tome: Int?, number: String?): ExChapterDto? = byId[id]
+        ?: if (tome != null && number != null) byNumber[tome to number] else null
+}
 
 @Serializable
 class ExPageDto(

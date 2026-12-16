@@ -3,8 +3,6 @@ package eu.kanade.tachiyomi.extension.ru.remanga
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
@@ -32,12 +30,14 @@ private val bannerPath = Regex("""/storage/_/exmanga\d+\.(?:jpe?g|png|webp)""", 
 internal val HttpUrl.isExMangaBanner: Boolean
     get() = bannerPath.matches(encodedPath)
 
-internal class ExMangaPageCache(private val directory: File) : Interceptor {
-    private val downloadLock = Mutex()
+internal class ExMangaPageCache(private val directory: File, private val account: () -> String) : Interceptor {
+    private val downloads = KeyedMutex<String>()
+
+    private fun archiveFile(key: String) = File(directory, "${account().encodeUtf8().sha256().hex()}-$key.zip")
 
     fun isAvailable(url: HttpUrl): Boolean {
         val page = url.fragment?.let(cachePage::matchEntire) ?: return false
-        val archive = File(directory, "${page.groupValues[1]}.zip")
+        val archive = archiveFile(page.groupValues[1])
         if (!archive.isFile) return false
         // Older versions could cache a chapter consisting of just the shared banner.
         return !url.isExMangaBanner || try {
@@ -47,16 +47,24 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
         }
     }
 
-    suspend fun preload(links: List<HttpUrl>, account: String, fetch: suspend (HttpUrl) -> Response): List<HttpUrl> {
+    suspend fun preload(links: List<HttpUrl>, chapter: String, fetch: suspend (HttpUrl) -> Response): List<HttpUrl> {
         val firstContent = links.indexOfFirst { !it.isExMangaBanner }
         if (firstContent < 0) throw ExMangaChapterMissingException()
         val key = Buffer().apply {
-            writeUtf8(account).writeByte(0)
-            links.forEach { writeUtf8(it.toString()).writeByte(0) }
+            writeUtf8(chapter).writeByte(0)
+            for (url in links) {
+                // A refreshed signature or a rotating introductory banner does not change the chapter.
+                val identity = if (url.isExMangaBanner) {
+                    "banner"
+                } else {
+                    url.newBuilder().removeAllQueryParameters("sign").removeAllQueryParameters("expires").fragment(null).build().toString()
+                }
+                writeUtf8(identity).writeByte(0)
+            }
         }.readByteString().sha256().hex()
-        val archive = File(directory, "$key.zip")
+        val archive = archiveFile(key)
         withContext(Dispatchers.IO) {
-            downloadLock.withLock {
+            downloads.withLock(archive.name) {
                 if (!archive.isFile) {
                     Files.createDirectories(directory.toPath())
                     val pending = File.createTempFile("chapter-", ".part", directory)
@@ -92,7 +100,7 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
                     val failure = e as? PageFailure
-                    if (failure?.httpCode == 404 && index == maxOf(1, firstContent)) {
+                    if (failure?.httpCode == 404 && index == firstContent) {
                         throw ExMangaChapterMissingException(failure)
                     }
                     val page = "Страница ${index + 1} из ${links.size} (${link.pathSegments.last()})"
@@ -130,7 +138,7 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
         val request = chain.request()
         val fragment = request.url.fragment ?: return chain.proceed(request)
         val page = cachePage.matchEntire(fragment) ?: return chain.proceed(request)
-        val file = File(directory, "${page.groupValues[1]}.zip")
+        val file = archiveFile(page.groupValues[1])
         if (!file.isFile) throw IOException("Кэш главы ExManga очищен. Откройте главу заново.")
         val zip = ZipFile(file)
         try {
@@ -139,7 +147,8 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
             val stream = object : FilterInputStream(zip.getInputStream(entry)) {
                 override fun close() = zip.close()
             }
-            file.setLastModified(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (now - file.lastModified() >= 120_000L) file.setLastModified(now)
             return Response.Builder()
                 .request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .header("Content-Type", mediaType)
@@ -153,13 +162,16 @@ internal class ExMangaPageCache(private val directory: File) : Interceptor {
 
     private class PageFailure(message: String, val httpCode: Int? = null) : IOException(message)
 
+    @Synchronized
     private fun trim(current: File) {
         val oldest = System.currentTimeMillis() - 1.days.inWholeMilliseconds
         var bytes = current.length()
-        directory.listFiles().orEmpty().filter { it != current }.sortedByDescending { it.lastModified() }.forEach { file ->
-            if (file.extension == "zip") bytes += file.length()
-            if (file.lastModified() < oldest || (file.extension == "zip" && bytes > MAX_BYTES)) file.delete()
-        }
+        val others = directory.listFiles().orEmpty().filter { it != current }
+        others.filter { it.lastModified() < oldest }.forEach { it.delete() }
+        others.filter { it.extension == "zip" && it.lastModified() >= oldest }
+            .sortedByDescending { it.lastModified() }.forEach { file ->
+                if (bytes + file.length() > MAX_BYTES) file.delete() else bytes += file.length()
+            }
     }
 
     private companion object {
