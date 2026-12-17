@@ -335,7 +335,7 @@ abstract class ReManga :
         SwitchPreferenceCompat(screen.context).apply {
             key = SHOW_RATING_PREF
             title = "Показывать рейтинг в начале описания"
-            summary = "Чтобы увидеть изменения, обновите карточку тайтла"
+            summary = "Оценка по десятибалльной шкале и число голосов. Обновите карточку тайтла после изменения настройки."
             setDefaultValue(true)
         }.also(screen::addPreference)
 
@@ -596,7 +596,7 @@ abstract class ReManga :
         val trimmed = query.trim()
         // The v2 catalog ignores `query` — text search lives on its own endpoint and ignores filters.
         if (trimmed.isNotEmpty()) return fetchSearchList(page, trimmed)
-        return fetchCatalogList(page) { addCatalogFilters(filters) }
+        return fetchCatalogList(page) { addCatalogFilters(filters, refreshLabels = page == 1) }
     }
 
     override val supportsFilterFetching = true
@@ -830,7 +830,9 @@ abstract class ReManga :
         if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
         return exPageCache.preload(links, url.toString()) { link ->
             if (revision != exAccountRevision.get()) throw IOException(ACCOUNT_CHANGED)
-            client.newCall(exImageRequest(link, logChapter)).await()
+            // Reader requests waiting for local pages can occupy every async slot for this host.
+            // Use the same interceptors and rate limiter on the cache's IO worker.
+            client.newCall(exImageRequest(link, logChapter)).execute()
         }
     }
 
@@ -1102,12 +1104,12 @@ abstract class ReManga :
     private fun restoreExImage(id: String, oldUrl: HttpUrl, index: Int): Request {
         // Mihon's imageRequest hook is synchronous, including for previously saved page lists.
         val pages = runBlocking(Dispatchers.IO) { fetchExPages(id, "") }
-        fun samePath(p: Page) = p.imageUrl?.toHttpUrlOrNull()?.let {
-            it.scheme == oldUrl.scheme && it.host == oldUrl.host && it.port == oldUrl.port && it.encodedPath == oldUrl.encodedPath
+        fun matches(p: Page) = p.imageUrl?.toHttpUrlOrNull()?.let {
+            // Old Mihon lists may still place the rotating banner before the manga.
+            (oldUrl.isExMangaBanner && it.isExMangaBanner) ||
+                (it.scheme == oldUrl.scheme && it.host == oldUrl.host && it.port == oldUrl.port && it.encodedPath == oldUrl.encodedPath)
         } == true
-        val match = pages.getOrNull(index)?.takeIf {
-            samePath(it) || (oldUrl.isExMangaBanner && it.imageUrl?.toHttpUrlOrNull()?.isExMangaBanner == true)
-        } ?: pages.firstOrNull(::samePath)
+        val match = pages.getOrNull(index)?.takeIf(::matches) ?: pages.firstOrNull(::matches)
             ?: throw IOException("Список страниц ExManga изменился. Очистите кэш глав в Mihon и откройте главу заново.")
         return Request.Builder().url(checkNotNull(match.imageUrl)).build()
     }

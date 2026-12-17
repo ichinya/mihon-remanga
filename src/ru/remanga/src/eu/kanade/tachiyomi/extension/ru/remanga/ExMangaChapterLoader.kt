@@ -28,7 +28,7 @@ internal class ExMangaChapterLoader(
         val key = Key(chapter, session())
         return locks.withLock(key) {
             val previous = synchronized(recent) { recent[key] }
-            if (previous is Ready && previous.pages.firstOrNull()?.let(isCached) == true) return@withLock previous.pages
+            if (previous is Ready && previous.pages.isNotEmpty() && previous.pages.all(isCached)) return@withLock previous.pages
             if (previous is Failed && requestedAt < previous.retryAt) throw previous.error
 
             try {

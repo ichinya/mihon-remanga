@@ -81,6 +81,7 @@ class TitleContentDto(
     @SerialName("secondary_name") private val secondaryName: String? = null,
     private val description: String? = null,
     @SerialName("avg_rating") private val avgRating: JsonPrimitive? = null,
+    @SerialName("count_rating") private val countRating: JsonPrimitive? = null,
     private val status: StatusDto? = null,
     private val cover: CoverDto? = null,
     private val img: CoverDto? = null,
@@ -99,18 +100,23 @@ class TitleContentDto(
 
     internal fun coverUrl(baseUrl: HttpUrl): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
 
+    internal fun ratingLabel(): String? {
+        val rating = avgRating?.contentOrNull?.toDoubleOrNull()?.takeIf { it > 0 && it <= 10 } ?: return null
+        return buildString {
+            append("Рейтинг — ").append(rating.toString().removeSuffix(".0").replace('.', ',')).append(" ★")
+            countRating?.longOrNull?.takeIf { it > 0 }?.let { append(" (голосов: $it)") }
+        }
+    }
+
     fun toSManga(manga: SManga, baseUrl: HttpUrl, showRating: Boolean): SManga = manga.apply {
         title = displayName ?: this.title
         thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
         val text = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl.toString()).text() }
-        val rating = avgRating?.contentOrNull?.toDoubleOrNull()?.takeIf { showRating && it > 0 && it <= 10 }
-        description = if (rating == null) {
-            text
-        } else {
-            buildString {
-                append("Рейтинг ReManga — ").append(rating.toString().removeSuffix(".0").replace('.', ',')).append(" из 10")
-                if (!text.isNullOrBlank()) append("\n\n").append(text)
-            }
+        val rating = if (showRating) ratingLabel() else null
+        description = when {
+            rating == null -> text
+            text.isNullOrBlank() -> rating
+            else -> "$rating\n\n$text"
         }
         genre = (genres.mapNotNull { it.name } + categories.mapNotNull { it.name })
             .distinct()

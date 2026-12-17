@@ -9,6 +9,8 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
+import java.text.Collator
+import java.util.Locale
 
 private val selectors = mapOf(
     "types" to "Тип произведения",
@@ -43,19 +45,45 @@ private class OptionFilter(name: String, val parameter: String, private val opti
 }
 
 private class Tag(name: String, val id: Int) : Filter.TriState(name)
-private class TagGroup(name: String, val parameter: String, tags: List<Tag>) : Filter.Group<Tag>(name, tags)
+private class TagGroup(name: String, val parameter: String, tags: List<Tag>, val applied: () -> Unit) : Filter.Group<Tag>(name, tags)
 
-internal fun HttpUrl.Builder.addCatalogFilters(filters: FilterList) {
+private fun MutableList<Filter<*>>.addTags(title: String, key: String, options: List<CatalogOption>) {
+    val index = size
+    val collator = Collator.getInstance(Locale.forLanguageTag("ru"))
+    val tags = options.map { Tag(it.name, it.id) }.sortedWith(compareBy(collator) { it.name })
+
+    // Mihon keeps the same FilterList when reopening the sheet. Refresh its immutable
+    // headings on Apply, so tapping a tri-state item never moves it under the finger.
+    fun group(): TagGroup {
+        val included = tags.filter { it.isIncluded() }
+        val excluded = tags.filter { it.isExcluded() }
+        val label = buildString {
+            append(title)
+            if (included.isNotEmpty()) append("\nВключены: ").append(included.joinToString { it.name })
+            if (excluded.isNotEmpty()) append("\nИсключены: ").append(excluded.joinToString { it.name })
+        }
+        val ordered = included + excluded + tags.filter { it.isIgnored() }
+        return TagGroup(label, key, ordered) {
+            this[index] = group()
+        }
+    }
+    add(group())
+}
+
+internal fun HttpUrl.Builder.addCatalogFilters(filters: FilterList, refreshLabels: Boolean = true) {
     for (filter in filters) {
         when (filter) {
             is OptionFilter -> if (filter.selected.isNotEmpty()) addQueryParameter(filter.parameter, filter.selected)
-            is TagGroup -> for (tag in filter.state) {
-                val key = when (tag.state) {
-                    Filter.TriState.STATE_INCLUDE -> filter.parameter
-                    Filter.TriState.STATE_EXCLUDE -> "exclude_${filter.parameter}"
-                    else -> continue
+            is TagGroup -> {
+                for (tag in filter.state) {
+                    val key = when (tag.state) {
+                        Filter.TriState.STATE_INCLUDE -> filter.parameter
+                        Filter.TriState.STATE_EXCLUDE -> "exclude_${filter.parameter}"
+                        else -> continue
+                    }
+                    addQueryParameter(key, tag.id.toString())
                 }
-                addQueryParameter(key, tag.id.toString())
+                if (refreshLabels) filter.applied()
             }
             else -> Unit
         }
@@ -63,7 +91,7 @@ internal fun HttpUrl.Builder.addCatalogFilters(filters: FilterList) {
 }
 
 internal fun filterList(data: JsonElement?): FilterList = FilterList(
-    buildList {
+    mutableListOf<Filter<*>>().apply {
         add(Filter.Header("Фильтры каталога работают при пустой строке поиска"))
         add(
             OptionFilter(
@@ -77,13 +105,13 @@ internal fun filterList(data: JsonElement?): FilterList = FilterList(
                 ),
             ),
         )
-        val options = data?.parseAs<CatalogOptions>() ?: return@buildList
+        val options = data?.parseAs<CatalogOptions>() ?: return@apply
         for ((key, title) in selectors) {
             val choices = options.getValue(key).map { it.name to it.id.toString() }
             add(OptionFilter(title, key, listOf("Любой" to "") + choices))
         }
         for ((key, title) in tagGroups) {
-            add(TagGroup(title, key, options.getValue(key).map { Tag(it.name, it.id) }))
+            addTags(title, key, options.getValue(key))
         }
     },
 )
