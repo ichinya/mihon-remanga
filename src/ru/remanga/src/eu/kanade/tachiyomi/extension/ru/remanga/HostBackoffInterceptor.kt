@@ -41,7 +41,8 @@ internal class HostBackoffInterceptor : Interceptor {
         val request = chain.request()
         val call = chain.call()
         val backoff = synchronized(hosts) { hosts.getOrPut(request.url.host) { HostBackoff() } }
-        val catalog = request.url.isRemangaApi && !request.url.encodedPath.startsWith("/api/v2/titles/chapters/")
+        val catalog = request.url.isRemangaApi && request.tag(BookmarkRequest::class.java) == null &&
+            !request.url.encodedPath.startsWith("/api/v2/titles/chapters/")
         val generation = try {
             backoff.awaitTurn(call, request.url.host, catalog)
         } catch (e: RetryLaterException) {

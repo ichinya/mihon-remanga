@@ -69,6 +69,57 @@ class RegressionTest {
     }
 
     @Test
+    fun preferredTitleFallsBackWhenTheSelectedLanguageIsMissing() {
+        assertEquals("Фогленд", preferredTitle(" Фогленд ", "Fogland", preferEnglish = false))
+        assertEquals("Fogland", preferredTitle("Фогленд", " Fogland ", preferEnglish = true))
+        assertEquals("Фогленд", preferredTitle("Фогленд", " ", preferEnglish = true))
+        assertEquals("Fogland", preferredTitle(null, "Fogland", preferEnglish = false))
+        assertNull(preferredTitle(" ", null, preferEnglish = true))
+    }
+
+    @Test
+    fun alternativesFollowTheRatingAndSynopsisWithoutRepeatingTheDisplayedTitle() {
+        val url = "https://remanga.org".toHttpUrl()
+        val title = Json.decodeFromString<TitleContentDto>(
+            """{"main_name":"Фогленд","secondary_name":"Fogland","another_name":"포그랜드 / fogland / ФОГЛЕНД / 포그랜드",
+                "description":"<p>Текст</p>","avg_rating":"9.7","count_rating":42}""",
+        )
+        assertEquals(
+            "Рейтинг — 9,7 ★ (голосов: 42)\n\nТекст\n\nАльтернативные названия\nFogland\n포그랜드",
+            title.descriptionFor("Фогленд", url, showRating = true),
+        )
+        assertEquals(
+            "Текст\n\nАльтернативные названия\nФогленд\n포그랜드",
+            title.descriptionFor("Fogland", url, showRating = false),
+        )
+    }
+
+    @Test
+    fun missingNamesOmitTheSectionAndSlashesInsideNamesArePreserved() {
+        val url = "https://remanga.org".toHttpUrl()
+        val title = TitleContentDto(mainName = "Фогленд", secondaryName = " ", anotherName = " Фогленд ")
+        assertNull(title.descriptionFor("Фогленд", url, showRating = false))
+        val aliases = TitleContentDto(anotherName = "Fate/stay night / A, B /  / Синоним")
+        assertEquals(
+            "Альтернативные названия\nFate/stay night\nA, B\nСиноним",
+            aliases.descriptionFor("Название", url, showRating = true),
+        )
+    }
+
+    @Test
+    fun chapterSortingUsesServerOrderingEvenBeforeTheFilterFormLoads() {
+        val filters = filterList(null)
+        val sort = filters.filterIsInstance<Filter.Select<*>>().first { it.name == "Сортировка" }
+        fun ordering(): String? = "https://example.org".toHttpUrl().newBuilder()
+            .apply { addCatalogFilters(filters) }.build().queryParameter("ordering")
+        assertEquals("-views", ordering())
+        sort.state = sort.values.indexOfFirst { it == "Сначала больше глав" }
+        assertEquals("-count_chapters", ordering())
+        sort.state = sort.values.indexOfFirst { it == "Сначала меньше глав" }
+        assertEquals("count_chapters", ordering())
+    }
+
+    @Test
     fun appliedTagsAreGroupedInTheHeadingAndReturnToAlphabeticalOrderWhenCleared() {
         Injekt.addSingleton<Json>(Json)
         val options = Json.parseToJsonElement(

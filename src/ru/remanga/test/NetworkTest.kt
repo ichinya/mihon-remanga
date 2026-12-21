@@ -59,6 +59,14 @@ class NetworkTest {
     }
 
     @Test
+    fun deniedBookmarksDoNotBlockThePublicCatalog() {
+        val client = client { reply(it, if (it.tag(BookmarkRequest::class.java) != null) 403 else 200) }
+        val privateRequest = Request.Builder().url(catalog).tag(BookmarkRequest::class.java, BookmarkRequest).build()
+        client.newCall(privateRequest).execute().use { assertEquals(403, it.code) }
+        client.get(catalog).use { assertTrue(it.isSuccessful) }
+    }
+
+    @Test
     fun retryAfterRemainsHostWide() {
         val client = client { reply(it, 403).newBuilder().header("Retry-After", "20").build() }
         client.get(catalog).close()

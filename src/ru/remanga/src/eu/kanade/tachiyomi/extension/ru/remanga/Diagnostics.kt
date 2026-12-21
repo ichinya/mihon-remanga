@@ -293,6 +293,8 @@ internal object DiagnosticsInterceptor : Interceptor {
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
+        // Personal catalog URLs contain a user ID or private bookmark list IDs.
+        if (request.tag(BookmarkRequest::class.java) != null) return chain.proceed(request)
         val authRequest = request.tag(ExChapterAuthRequest::class.java)
         val recovery = authRequest == ExChapterAuthRequest.RECOVERY
         val trace = request.tag(RequestTrace::class.java) ?: RequestTrace()

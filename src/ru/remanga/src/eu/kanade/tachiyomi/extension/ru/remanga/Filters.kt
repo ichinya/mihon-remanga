@@ -92,7 +92,7 @@ internal fun HttpUrl.Builder.addCatalogFilters(filters: FilterList, refreshLabel
 
 internal fun filterList(data: JsonElement?): FilterList = FilterList(
     mutableListOf<Filter<*>>().apply {
-        add(Filter.Header("Фильтры каталога работают при пустой строке поиска"))
+        add(Filter.Header("Для фильтрации каталога оставьте поиск пустым. В закладках можно искать по русскому названию."))
         add(
             OptionFilter(
                 "Сортировка",
@@ -102,9 +102,14 @@ internal fun filterList(data: JsonElement?): FilterList = FilterList(
                     "По рейтингу" to "-rating",
                     "По дате обновления" to "-chapter_date",
                     "По новизне" to "-id",
+                    "Сначала больше глав" to "-count_chapters",
+                    "Сначала меньше глав" to "count_chapters",
                 ),
             ),
         )
+        val folderIndex = size + 1
+        add(BookmarkFilter { this[folderIndex] = it })
+        add(BookmarkFilter.hint())
         val options = data?.parseAs<CatalogOptions>() ?: return@apply
         for ((key, title) in selectors) {
             val choices = options.getValue(key).map { it.name to it.id.toString() }

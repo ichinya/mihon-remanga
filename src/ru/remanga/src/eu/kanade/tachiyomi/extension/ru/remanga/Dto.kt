@@ -51,6 +51,12 @@ internal fun hasNext(next: JsonPrimitive?): Boolean {
     return s.isNotBlank() && s != "null"
 }
 
+internal fun preferredTitle(mainName: String?, secondaryName: String?, preferEnglish: Boolean): String? {
+    val main = mainName?.trim()?.takeIf { it.isNotEmpty() }
+    val secondary = secondaryName?.trim()?.takeIf { it.isNotEmpty() }
+    return if (preferEnglish) secondary ?: main else main ?: secondary
+}
+
 @Serializable
 class CatalogItemDto(
     val dir: String,
@@ -59,9 +65,9 @@ class CatalogItemDto(
     @SerialName("secondary_name") private val secondaryName: String? = null,
     private val cover: CoverDto? = null,
 ) {
-    fun toSManga(baseUrl: HttpUrl): SManga = SManga.create().apply {
+    fun toSManga(baseUrl: HttpUrl, preferEnglish: Boolean): SManga = SManga.create().apply {
         url = dir
-        title = mainName ?: secondaryName ?: dir
+        title = preferredTitle(mainName, secondaryName, preferEnglish) ?: dir
         thumbnail_url = cover?.url(baseUrl)?.toString()
     }
 }
@@ -79,6 +85,7 @@ class TitleContentDto(
     val id: Long = 0L,
     @SerialName("main_name") private val mainName: String? = null,
     @SerialName("secondary_name") private val secondaryName: String? = null,
+    @SerialName("another_name") private val anotherName: String? = null,
     private val description: String? = null,
     @SerialName("avg_rating") private val avgRating: JsonPrimitive? = null,
     @SerialName("count_rating") private val countRating: JsonPrimitive? = null,
@@ -93,10 +100,10 @@ class TitleContentDto(
     val branches: List<BranchDto> = emptyList(),
 ) {
     internal val hasData: Boolean
-        get() = mainName != null || branches.isNotEmpty()
+        get() = displayName != null || branches.isNotEmpty()
 
     internal val displayName: String?
-        get() = mainName ?: secondaryName
+        get() = preferredTitle(mainName, secondaryName, preferEnglish = false)
 
     internal fun coverUrl(baseUrl: HttpUrl): HttpUrl? = cover?.url(baseUrl) ?: img?.url(baseUrl)
 
@@ -108,16 +115,22 @@ class TitleContentDto(
         }
     }
 
-    fun toSManga(manga: SManga, baseUrl: HttpUrl, showRating: Boolean): SManga = manga.apply {
-        title = displayName ?: this.title
-        thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
-        val text = this@TitleContentDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl.toString()).text() }
+    internal fun descriptionFor(title: String, baseUrl: HttpUrl, showRating: Boolean): String? {
+        val text = description?.let { Jsoup.parseBodyFragment(it, baseUrl.toString()).text() }
+        val names = (listOfNotNull(mainName, secondaryName) + anotherName.orEmpty().split(" / "))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+        val alternatives = names.takeIf { it.isNotEmpty() }?.joinToString("\n", prefix = "Альтернативные названия\n")
         val rating = if (showRating) ratingLabel() else null
-        description = when {
-            rating == null -> text
-            text.isNullOrBlank() -> rating
-            else -> "$rating\n\n$text"
-        }
+        return listOfNotNull(rating, text?.takeIf { it.isNotBlank() }, alternatives)
+            .joinToString("\n\n").ifEmpty { null }
+    }
+
+    fun toSManga(manga: SManga, baseUrl: HttpUrl, showRating: Boolean, preferEnglish: Boolean): SManga = manga.apply {
+        title = preferredTitle(mainName, secondaryName, preferEnglish) ?: this.title
+        thumbnail_url = coverUrl(baseUrl)?.toString() ?: thumbnail_url
+        description = descriptionFor(title, baseUrl, showRating)
         genre = (genres.mapNotNull { it.name } + categories.mapNotNull { it.name })
             .distinct()
             .joinToString()

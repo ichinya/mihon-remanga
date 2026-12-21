@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.LruCache
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
@@ -79,6 +80,7 @@ abstract class ReManga :
 
     private val showFreeDate get() = preferences.getBoolean(SHOW_FREE_DATE_PREF, true)
 
+    private val preferEnglish get() = preferences.getString(TITLE_LANGUAGE_PREF, "ru") == "en"
     private val showRating get() = preferences.getBoolean(SHOW_RATING_PREF, true)
 
     private val useExManga get() = preferences.getBoolean(EX_PAID_PREF, true)
@@ -330,6 +332,15 @@ abstract class ReManga :
             title = "Показывать дату бесплатного доступа"
             summary = "Указывать в названии главы, когда её можно будет читать бесплатно"
             setDefaultValue(true)
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = TITLE_LANGUAGE_PREF
+            title = "Язык названий"
+            entries = arrayOf("Русский", "Английский")
+            entryValues = arrayOf("ru", "en")
+            summary = "%s. Для тайтлов в библиотеке включите обновление названий в расширенных настройках Mihon и обновите карточку."
+            setDefaultValue("ru")
         }.also(screen::addPreference)
 
         SwitchPreferenceCompat(screen.context).apply {
@@ -594,9 +605,27 @@ abstract class ReManga :
         filters: FilterList,
     ): MangasPage {
         val trimmed = query.trim()
-        // The v2 catalog ignores `query` — text search lives on its own endpoint and ignores filters.
-        if (trimmed.isNotEmpty()) return fetchSearchList(page, trimmed)
-        return fetchCatalogList(page) { addCatalogFilters(filters, refreshLabels = page == 1) }
+        val bookmarks = filters.filterIsInstance<BookmarkFilter>().firstOrNull()
+        if (bookmarks == null || !bookmarks.active) {
+            bookmarks?.clear()
+            if (trimmed.isNotEmpty()) return fetchSearchList(page, trimmed)
+            return fetchCatalogList(page) { addCatalogFilters(filters, refreshLabels = page == 1) }
+        }
+
+        val session = bookmarkSession(client.cookieJar.loadForRequest(siteUrl))
+        if (session == null) {
+            bookmarks.clear()
+            throw IOException("Для просмотра закладок войдите на ReManga через WebView и снова примените фильтр.")
+        }
+        val ids = bookmarks.selection(session.userId, page) {
+            val url = "$API_URL/v2/users/${session.userId}/user_bookmarks/".toHttpUrl()
+            apiGet(url, session = session).parseAs<BookmarkFolders>().results
+        }
+        return fetchCatalogList(page, session) {
+            addCatalogFilters(filters, refreshLabels = page == 1)
+            bookmarks.applyTo(this, ids)
+            if (trimmed.isNotEmpty()) addQueryParameter("search", trimmed)
+        }
     }
 
     override val supportsFilterFetching = true
@@ -621,7 +650,7 @@ abstract class ReManga :
         }
         if (title.id > 0 && knownDir(title.id) != dir) preferences.edit().putString("legacy_title_dir_${title.id}", dir).apply()
         trackManga(dir)
-        val updatedManga = if (fetchDetails) title.toSManga(manga, siteUrl, showRating) else manga
+        val updatedManga = if (fetchDetails) title.toSManga(manga, siteUrl, showRating, preferEnglish) else manga
         val updatedChapters = if (fetchChapters) fetchChapters(title) else chapters
         return SMangaUpdate(updatedManga, updatedChapters)
     }
@@ -689,8 +718,11 @@ abstract class ReManga :
             resolveLegacyTitle(legacyId, "") ?: return null
         }
         if (!title.hasData) return null
-        val manga = SManga.create().apply { this.url = if (legacyId == null) key else dir }
-        return title.toSManga(manga, siteUrl, showRating)
+        val manga = SManga.create().apply {
+            this.url = if (legacyId == null) key else dir
+            this.title = dir
+        }
+        return title.toSManga(manga, siteUrl, showRating, preferEnglish)
     }
 
     override fun getMangaUrl(manga: SManga): String {
@@ -910,21 +942,24 @@ abstract class ReManga :
         }
     }
 
-    private suspend fun fetchCatalogList(page: Int, params: HttpUrl.Builder.() -> Unit): MangasPage {
+    private suspend fun fetchCatalogList(page: Int, session: BookmarkSession? = null, params: HttpUrl.Builder.() -> Unit): MangasPage {
         val dto = apiGet(
             "$API_URL/v2/search/catalog/".toHttpUrl().newBuilder()
                 .addQueryParameter("page", page.toString())
                 .addQueryParameter("count", PAGE_SIZE.toString())
                 .apply(params)
                 .build(),
+            session = session,
         ).parseAs<CatalogDto>()
-        val mangas = dto.results.map { it.toSManga(siteUrl) }
+        val english = preferEnglish
+        val mangas = dto.results.map { it.toSManga(siteUrl, english) }
         return MangasPage(mangas, dto.hasNextPage())
     }
 
     private suspend fun fetchSearchList(page: Int, query: String): MangasPage {
         val dto = searchTitles(page, query)
-        val mangas = dto.results.map { it.toSManga(siteUrl) }
+        val english = preferEnglish
+        val mangas = dto.results.map { it.toSManga(siteUrl, english) }
         return MangasPage(mangas, dto.hasNextPage())
     }
 
@@ -1014,8 +1049,15 @@ abstract class ReManga :
         return m.groupValues[1]
     }
 
-    private suspend fun apiGet(url: HttpUrl, allowNotFound: Boolean = false, context: TitleContext? = null): Response {
-        val response = if (allowNotFound || context != null) {
+    private suspend fun apiGet(
+        url: HttpUrl,
+        allowNotFound: Boolean = false,
+        context: TitleContext? = null,
+        session: BookmarkSession? = null,
+    ): Response {
+        val response = if (session != null) {
+            client.newCall(session.request(url, headers)).await()
+        } else if (allowNotFound || context != null) {
             val request = Request.Builder().url(url).headers(headers).cacheControl(DEFAULT_CACHE_CONTROL)
                 .tag(TitleLookup::class.java, TitleLookup.takeIf { allowNotFound })
                 .tag(TitleContext::class.java, context).build()
@@ -1025,6 +1067,9 @@ abstract class ReManga :
         }
         if (response.isSuccessful || (allowNotFound && response.code == 404)) return response
         response.use {
+            if (session != null && (it.code == 401 || it.code == 403)) {
+                throw IOException("Не удалось открыть закладки (HTTP ${it.code}). Войдите заново на ReManga через WebView.")
+            }
             val message = when (it.code) {
                 401 -> "Откройте WebView и войдите в аккаунт ReManga."
                 403 -> "ReManga отклонила запрос. Проверьте доступ к этой странице в WebView."
@@ -1060,6 +1105,7 @@ abstract class ReManga :
         const val CHAPTERS_PER_PAGE = 100
         const val SHOW_LOCKED_PREF = "show_locked_chapters"
         const val SHOW_FREE_DATE_PREF = "show_free_publication_date"
+        const val TITLE_LANGUAGE_PREF = "title_language"
         const val SHOW_RATING_PREF = "show_rating"
         const val AUTO_UPLOAD_PREF = "auto_upload_logs"
         const val EX_PAID_PREF = "read_paid_via_exmanga"
