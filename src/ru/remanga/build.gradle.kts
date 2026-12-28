@@ -7,7 +7,7 @@ plugins {
 
 keiyoushi {
     name = "Remanga"
-    versionCode = 179
+    versionCode = 180 + providers.environmentVariable("REMANGA_BUILD_NUMBER").orNull.orEmpty().ifEmpty { "0" }.toInt()
     contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
@@ -37,6 +37,13 @@ dependencies {
 }
 
 android {
+    // The signing job receives only the APK and metadata. Gradle never needs either production key.
+    if (providers.gradleProperty("remangaUnsignedApk").orNull == "true") {
+        buildTypes.named("release") {
+            signingConfig = null
+        }
+    }
+
     // The extension plugin compiles everything under src/ into the APK.
     sourceSets.named("test") {
         kotlin.directories.add("test")

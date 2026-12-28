@@ -486,9 +486,9 @@ abstract class ReManga :
             title = "Очистить лог диагностики",
             summary = "Удаляет все сохранённые записи",
             action = {
-                Diagnostics.clear()
-                lastError?.summary = "ошибок не зафиксировано"
-                Toast.makeText(context, "Лог очищен", Toast.LENGTH_SHORT).show()
+                val cleared = Diagnostics.clear()
+                if (cleared) lastError?.summary = "ошибок не зафиксировано"
+                Toast.makeText(context, if (cleared) "Лог очищен" else "Не удалось очистить журнал", Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -703,7 +703,7 @@ abstract class ReManga :
             if (response.code == 404) {
                 null
             } else {
-                response.parseAs<TitleContentDto>()
+                response.parseAs<TitleContentDto>().validated()
             }
         }
     }
@@ -717,7 +717,6 @@ abstract class ReManga :
         } else {
             resolveLegacyTitle(legacyId, "") ?: return null
         }
-        if (!title.hasData) return null
         val manga = SManga.create().apply {
             this.url = if (legacyId == null) key else dir
             this.title = dir
@@ -767,7 +766,10 @@ abstract class ReManga :
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         preferences.edit().putInt(STAT_CHAPTERS_PREF, preferences.getInt(STAT_CHAPTERS_PREF, 0) + 1).apply()
         if (chapter.scanlator == "exmanga") {
-            val exId = "$exMangaDomain${chapter.url}".toHttpUrlOrNull()?.queryParameter("id")
+            val exId = siteUrl.resolve(chapter.url)?.queryParameter("id")
+                ?: chapterChapterId(chapter.url)?.let { id ->
+                    preferences.getLong("ex_for_$id", id.toLong()).toString()
+                }
             if (exId != null) return fetchExPages(exId, chapter.name)
         }
         // url formats: "/manga/{titleId}ch{chapterId}" (ours + old extension) or "/titles/{dir}?chapter={id}"
@@ -990,33 +992,30 @@ abstract class ReManga :
             emptyList()
         }
 
-        val index = ExChapterIndex(exChapters)
-        val editor = preferences.edit()
-        val chapters = mutableListOf<SChapter>()
+        val originals = linkedMapOf<Long, Pair<ChapterItemDto, String?>>()
         for (branch in title.branches) {
             var page = 1
             while (true) {
                 val dto = apiGet(chaptersApiUrl(branch.id, page), context = TitleContext(title.displayName)).parseAs<ChaptersDto>()
-                val items = dto.results
-                if (items.isEmpty()) break
-                chapters += items.mapNotNull { item ->
-                    if (item.isLocked && !showLocked) return@mapNotNull null
-                    item.toSChapter(
-                        title.id,
-                        showFreeDate,
-                        branch.publisherName(),
-                        index,
-                    ).also { chapter ->
-                        if (chapter.scanlator == "exmanga") {
-                            val exId = chapter.url.substringAfter("id=").toLong()
-                            if (preferences.getLong("ex_title_$exId", 0) != title.id) editor.putLong("ex_title_$exId", title.id)
-                            if (preferences.getLong("ex_web_chapter_$exId", exId) != item.id) editor.putLong("ex_web_chapter_$exId", item.id)
-                        }
-                    }
-                }
-                if (!dto.hasNextPage()) break
+                for (item in dto.results) originals.putIfAbsent(item.id, item to branch.publisherName())
+                if (dto.results.isEmpty() || !dto.hasNextPage()) break
                 page++
             }
+        }
+        val index = ExChapterIndex(exChapters, originals.values.map { it.first })
+        val editor = preferences.edit()
+        val includeLocked = showLocked
+        val freeDate = showFreeDate
+        val chapters = originals.values.mapNotNull { (item, publisher) ->
+            if (item.isLocked && !includeLocked) return@mapNotNull null
+            val match = item.match(index)
+            if (match != null) {
+                val exId = match.id
+                if (preferences.getLong("ex_title_$exId", 0) != title.id) editor.putLong("ex_title_$exId", title.id)
+                if (preferences.getLong("ex_web_chapter_$exId", exId) != item.id) editor.putLong("ex_web_chapter_$exId", item.id)
+                if (preferences.getLong("ex_for_${item.id}", item.id) != exId) editor.putLong("ex_for_${item.id}", exId)
+            }
+            item.toSChapter(title.id, freeDate, publisher, match)
         }
         editor.apply()
         return chapters

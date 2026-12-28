@@ -107,9 +107,10 @@ internal fun filterList(data: JsonElement?): FilterList = FilterList(
                 ),
             ),
         )
-        val folderIndex = size + 1
-        add(BookmarkFilter { this[folderIndex] = it })
+        val bookmarks = BookmarkFilter()
+        add(bookmarks)
         add(BookmarkFilter.hint())
+        add(bookmarks.folderGroup)
         val options = data?.parseAs<CatalogOptions>() ?: return@apply
         for ((key, title) in selectors) {
             val choices = options.getValue(key).map { it.name to it.id.toString() }

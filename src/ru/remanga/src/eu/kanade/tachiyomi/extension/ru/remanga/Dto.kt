@@ -15,6 +15,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl
 import org.jsoup.Jsoup
+import java.io.IOException
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
@@ -99,8 +100,10 @@ class TitleContentDto(
     private val creators: JsonElement? = null,
     val branches: List<BranchDto> = emptyList(),
 ) {
-    internal val hasData: Boolean
-        get() = displayName != null || branches.isNotEmpty()
+    internal fun validated(): TitleContentDto {
+        if (id <= 0 || displayName == null) throw IOException("ReManga вернула неполную карточку. Повторите обновление позже.")
+        return this
+    }
 
     internal val displayName: String?
         get() = preferredTitle(mainName, secondaryName, preferEnglish = false)
@@ -195,19 +198,19 @@ class ChapterItemDto(
     val isLocked: Boolean
         get() = isPaid == true && !isBought
 
-    fun toSChapter(
+    internal val volumeNumber: Pair<Int, String>?
+        get() = if (tome != null && !chapter.isNullOrBlank()) tome to chapter else null
+
+    internal fun chapterUrl(titleId: Long) = "/manga/${titleId}ch$id"
+
+    internal fun match(index: ExChapterIndex): ExChapterDto? = if (isPaid == false || isBought) null else index.match(this)
+
+    internal fun toSChapter(
         titleId: Long,
         showFreeDate: Boolean,
         branchPublisher: String?,
-        exChapters: ExChapterIndex,
+        exMatch: ExChapterDto?,
     ): SChapter = SChapter.create().apply {
-        // Some chapter lists omit is_paid. Preserve the existing source choice in that case.
-        val exMatch = if (isPaid == false || isBought) {
-            null
-        } else {
-            exChapters.match(id, tome, chapter)
-        }
-
         val chapterTitle = buildString {
             if (tome != null) {
                 append("Том ").append(tome).append(". ")
@@ -225,13 +228,8 @@ class ChapterItemDto(
         } else {
             publishers.firstOrNull()?.name ?: branchPublisher
         }
-        url = if (exMatch != null) {
-            "/chapter?id=${exMatch.id}"
-        } else {
-            // Old-extension url format /manga/{titleId}ch{chapterId} — keeps pre-migration
-            // downloads matched to the chapter list. Numeric id resolves in v2 chapter detail.
-            "/manga/${titleId}ch$id"
-        }
+        // Mihon uses this key across changes of provider and temporary history failures.
+        url = chapterUrl(titleId)
         date_upload = parseChapterDate(uploadDate)
     }
 }
@@ -270,13 +268,20 @@ class ExChapterDto(
     val chapter: String = "",
 )
 
-class ExChapterIndex(chapters: List<ExChapterDto>) {
+internal class ExChapterIndex(chapters: List<ExChapterDto>, originals: Collection<ChapterItemDto>) {
     private val byId = chapters.associateBy { it.id }
     private val byNumber = chapters.filter { it.chapter.isNotBlank() }
         .groupBy { it.tome to it.chapter }.mapValues { it.value.singleOrNull() }
+    private val originalIds = originals.mapTo(mutableSetOf()) { it.id }
+    private val occurrences = originals.mapNotNull { it.volumeNumber }.groupingBy { it }.eachCount()
 
-    fun match(id: Long, tome: Int?, number: String?): ExChapterDto? = byId[id]
-        ?: if (tome != null && number != null) byNumber[tome to number] else null
+    fun match(item: ChapterItemDto): ExChapterDto? {
+        byId[item.id]?.let { return it }
+        val number = item.volumeNumber ?: return null
+        if (occurrences[number] != 1) return null
+        // Reserve exact IDs even if the other translation comes from a later branch.
+        return byNumber[number]?.takeUnless { it.id in originalIds }
+    }
 }
 
 @Serializable

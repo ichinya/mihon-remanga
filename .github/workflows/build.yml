@@ -1,99 +1,113 @@
 name: Build and publish
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Опубликовать промежуточную версию с прежним отпечатком репозитория"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: publish
+  group: remanga-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  REMANGA_BUILD_NUMBER: ${{ github.run_number }}
+
 jobs:
-  build:
+  check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 17
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Compute auto version
-        env:
-          RUN_NUMBER: ${{ github.run_number }}
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Check release policy, formatting, unit tests and release lint
         run: |
-          BASE=$(grep -oE 'versionCode = [0-9]+' src/ru/remanga/build.gradle.kts | grep -oE '[0-9]+')
-          N=$((BASE + RUN_NUMBER))
-          sed -i "s/versionCode = [0-9]*/versionCode = $N/" src/ru/remanga/build.gradle.kts
-          echo "versionCode=$N" >> "$GITHUB_ENV"
-
-      - name: Build release APK
-        env:
-          KEY_STORE_PASSWORD: remanga-debug
-          ALIAS: remanga
-          KEY_PASSWORD: remanga-debug
-        run: ./gradlew :src:ru:remanga:assembleRelease
-
-      - name: Collect artifacts
+          python -B -m unittest discover -s .github/scripts -p 'test_*.py'
+          ./gradlew :src:ru:remanga:spotlessCheck
+          ./gradlew :src:ru:remanga:testDebugUnitTest :src:ru:remanga:lintRelease
+          git diff --exit-code
+      - name: Package unsigned release without production keys
         run: |
-          INFO=src/ru/remanga/build/keiyoushi-source-info.json
-          VERSION=$(jq -r .versionName "$INFO")
-          CODE=$(jq -r .versionCode "$INFO")
-          APK=$(find src/ru/remanga/build/outputs/apk -name "tachiyomi-ru.remanga-v$VERSION.apk")
-          cp "$APK" Remanga.apk
-          {
-            echo "version=$VERSION"
-            echo "code=$CODE"
-            echo "apk=$APK"
-          } >> "$GITHUB_ENV"
+          ./gradlew -PremangaUnsignedApk=true :src:ru:remanga:packageRelease :src:ru:remanga:generateSourceInfo
+          git diff --exit-code
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+        with:
+          name: unsigned-remanga
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            src/ru/remanga/build/outputs/apk/release/*.apk
+            src/ru/remanga/build/keiyoushi-source-info.json
 
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
+  transition:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    environment: release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-remanga
+          path: src/ru/remanga/build
+      - name: Prepare Android tools and current extension index
         run: |
-          gh release create "v$version" \
-            --title "Remanga v$version" \
-            --notes "Автосборка: versionName $version, versionCode $code" \
-            "$apk" "Remanga.apk"
-
-      - name: Publish repo branch (Mihon extension repo)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin repo >/dev/null 2>&1; then
-            git fetch origin repo --depth 1
-            git worktree add publish FETCH_HEAD
-          else
-            git worktree add --orphan publish
+          if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
           fi
-          cd publish
-          mkdir -p apk icon
-          # keep old APKs: cached repo indexes on devices may still point at them
-          cp "../$apk" "apk/$(basename "$apk")"
-          cp ../src/ru/remanga/res/drawable-xxxhdpi/remanga_logo.png \
-            "icon/eu.kanade.tachiyomi.extension.ru.remanga.png"
-          # Mihon's legacy path builds apkUrl as "$base/apk/$apk" — the field must hold the bare
-          # filename, not a path with the apk/ prefix (prefixed name 404s the download).
-          jq -nc --arg v "$version" --argjson c "$code" --arg a "$(basename "$apk")" \
-            '[{name:"Tachiyomi: Remanga",pkg:"eu.kanade.tachiyomi.extension.ru.remanga",apk:$a,lang:"ru",code:$c,version:$v,nsfw:1,sources:[{name:"Remanga",lang:"ru",id:"8983242087533137528",baseUrl:"https://remanga.org"}]}]' \
-            > index.min.json
-          # older Mihon versions and forks fetch the pretty index.json instead of the minified one
-          jq . index.min.json > index.json
-          # Mihon's ExtensionStoreService requires repo.json for legacy-array repos (index_v2 null = stay legacy)
-          jq -nc --arg fp "707c7a401975a24137992e1811cbde44d378f5719628e840d1a41e06932888ff" \
-            '{index_v2:null,meta:{name:"Remanga",shortName:"Remanga",website:"https://remanga.org",signingKeyFingerprint:$fp}}' \
-            > repo.json
-          git add -A
-          git commit -m "Remanga v$version"
-          git push origin HEAD:repo
+          git fetch origin repo --depth 1
+          git worktree add --detach publish FETCH_HEAD
+      - name: Sign transition APK with the pinned lineage
+        env:
+          REMANGA_LEGACY_KEYSTORE_BASE64: ${{ secrets.REMANGA_LEGACY_KEYSTORE_BASE64 }}
+          REMANGA_LEGACY_KEYSTORE_PASSWORD: ${{ secrets.REMANGA_LEGACY_KEYSTORE_PASSWORD }}
+          REMANGA_KEYSTORE_BASE64: ${{ secrets.REMANGA_KEYSTORE_BASE64 }}
+          REMANGA_KEYSTORE_PASSWORD: ${{ secrets.REMANGA_KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          python -B .github/scripts/rotation.py
+      - name: Verify APK, certificate and Mihon index
+        run: |
+          python -B .github/scripts/prepare_release.py publish
+          git -C publish diff --exit-code -- repo.json
+          sha256sum Remanga.apk
+
+      - name: Publish verified artifacts
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git -C publish config user.name "github-actions[bot]"
+          git -C publish config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C publish add -- apk icon index.json index.min.json
+          git -C publish commit -m "Remanga v$version"
+          gh release create "v$version" --target "$GITHUB_SHA" \
+            --title "Remanga v$version" \
+            --notes "Промежуточная версия $version, код $code. Обновите Remanga через Mihon, не удаляя расширение. Отпечаток репозитория пока сохранён. SHA-256 APK — $(sha256sum Remanga.apk | cut -d' ' -f1)." \
+            "$apk" Remanga.apk
+          git -C publish push origin HEAD:repo

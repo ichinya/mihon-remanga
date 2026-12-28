@@ -19,6 +19,7 @@ import okio.Buffer
 import okio.ByteString.Companion.encodeUtf8
 import okio.buffer
 import okio.source
+import java.io.EOFException
 import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
@@ -28,8 +29,10 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.time.Duration.Companion.days
@@ -90,14 +93,34 @@ internal class ExMangaPageCache(private val directory: File, private val account
     fun isAvailable(url: HttpUrl): Boolean {
         val page = url.fragment?.let(cachePage::matchEntire) ?: return false
         val dir = chapterDir(page.groupValues[1])
-        if (dir.resolve(page.groupValues[2]).isFile || active.containsKey(dir) || cooldown(dir) != null) return true
+        val index = page.groupValues[2]
         val archive = legacy(dir)
-        if (!archive.isFile) return false
-        return !url.isExMangaBanner || try {
-            ZipFile(archive).use { it.size() > 1 }
-        } catch (_: IOException) {
+        if (archive.isFile) return readable(archive, index, url.isExMangaBanner)
+        val file = dir.resolve(index)
+        if (file.isFile) return readable(file, index)
+        return active.containsKey(dir) || cooldown(dir) != null
+    }
+
+    private fun readable(file: File, index: String, banner: Boolean = false): Boolean {
+        val modified = file.lastModified()
+        return try {
+            ZipFile(file).use { zip ->
+                if (banner && zip.size() == 1) throw ZipException("В архиве только баннер.")
+                zip.page(index)
+                true
+            }
+        } catch (e: IOException) {
+            discardCorrupt(file, modified, e)
             false
         }
+    }
+
+    private fun ZipFile.page(index: String): ZipEntry = getEntry(index)
+        ?.takeIf { it.size > 0 && !it.comment.isNullOrBlank() }
+        ?: throw ZipException("В кэше ExManga отсутствует страница или её формат.")
+
+    private fun discardCorrupt(file: File, modified: Long, error: IOException) {
+        if ((error is ZipException || error is EOFException) && file.lastModified() == modified) file.delete()
     }
 
     suspend fun preload(links: List<HttpUrl>, chapter: String, fetch: suspend (HttpUrl) -> Response): List<HttpUrl> {
@@ -125,7 +148,7 @@ internal class ExMangaPageCache(private val directory: File, private val account
 
     private suspend fun Download.start() {
         val archive = legacy(dir)
-        if (archive.isFile) {
+        if (archive.isFile && readable(archive, order.first().toString())) {
             touch(archive)
             return
         }
@@ -176,7 +199,7 @@ internal class ExMangaPageCache(private val directory: File, private val account
     private suspend fun Download.savePage(position: Int) {
         val index = order[position]
         val target = dir.resolve(index.toString())
-        if (!target.isFile) fetchPage(index, position, target)
+        if (!target.isFile || !readable(target, index.toString())) fetchPage(index, position, target)
         pages[index].countDown()
     }
 
@@ -247,14 +270,33 @@ internal class ExMangaPageCache(private val directory: File, private val account
             if (!file.isFile) throw download?.error ?: cooldown(dir) ?: IOException("Кэш главы ExManga очищен. Откройте главу заново.")
         }
         if (dir != chapterDir(page.groupValues[1])) throw IOException("Учётная запись ExManga изменилась.")
-        val zip = ZipFile(file)
+        touch(if (file == archive) file else dir)
+        val modified = file.lastModified()
+        val zip = try {
+            ZipFile(file)
+        } catch (e: IOException) {
+            discardCorrupt(file, modified, e)
+            throw e
+        }
         try {
-            val entry = zip.getEntry(page.groupValues[2]) ?: throw IOException("В кэше ExManga отсутствует страница.")
-            val mediaType = entry.comment ?: throw IOException("Неизвестный формат изображения в кэше ExManga.")
+            val entry = zip.page(page.groupValues[2])
+            val mediaType = checkNotNull(entry.comment)
             val stream = object : FilterInputStream(zip.getInputStream(entry)) {
+                private val crc = CRC32()
+
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int = try {
+                    val count = super.read(bytes, offset, length)
+                    if (count > 0) crc.update(bytes, offset, count)
+                    if (count == -1 && crc.value != entry.crc) throw ZipException("Повреждена страница ExManga.")
+                    count
+                } catch (e: IOException) {
+                    zip.close()
+                    discardCorrupt(file, modified, e)
+                    throw e
+                }
+
                 override fun close() = zip.close()
             }
-            touch(if (file == archive) file else dir)
             return Response.Builder()
                 .request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .header("Content-Type", mediaType)
@@ -262,6 +304,7 @@ internal class ExMangaPageCache(private val directory: File, private val account
                 .build()
         } catch (e: Exception) {
             zip.close()
+            if (e is IOException) discardCorrupt(file, modified, e)
             throw e
         }
     }

@@ -37,6 +37,52 @@ class DiagnosticLogTest {
     }
 
     @Test
+    fun onlyOwnedLegacyJournalsAreMigratedExportedUploadedAndRemoved() {
+        val old = folder.newFolder("logs")
+        val migrated = DiagnosticLog(old.resolve("remanga"), old)
+        val owned = buildJsonObject {
+            put("source", "remanga")
+            put("ver", "remanga-v1.6.232")
+            put("level", "ERROR")
+            put("msg", "ours")
+            put("id", "ours")
+            put("ts", 123L)
+        }
+        val data = owned.toString() + "\n"
+        val mixed = old.resolve("2026-12-14.jsonl").apply { writeText(data + entry("foreign")) }
+        val unknown = old.resolve("2026-12-15.jsonl").apply { writeText(entry("foreign").toString()) }
+        val valid = old.resolve("2026-12-16.jsonl").apply { writeText(data) }
+        val unrelated = old.resolve("other.jsonl").apply { writeText(data) }
+        assertEquals(owned.toString(), migrated.recentText { it.toString() })
+        assertFalse(valid.exists())
+        val nested = old.resolve("remanga/other.jsonl").apply { writeText(entry("other").toString()) }
+        val sent = mutableListOf<String>()
+        migrated.upload {
+            sent.add(it.decodeToString())
+            LogReceipt(emptyList(), emptyList())
+        }
+        assertEquals(listOf(data), sent)
+        assertTrue(migrated.clear())
+        assertTrue(listOf(mixed, unknown, unrelated, nested).all { it.isFile })
+        assertEquals(data + entry("foreign"), mixed.readText())
+        assertEquals("", migrated.recentText { it.toString() })
+    }
+
+    @Test
+    fun overflowKeepsNewestWholeLinesAndWriteErrorsAreReported() {
+        val result = (1..70).map { log.append(entry(it.toString(), "Я".repeat(4000)), today) }
+        assertTrue(LogWrite.ROTATED in result)
+        val file = folder.root.resolve("$today.jsonl")
+        assertTrue(file.length() <= 512 * 1024)
+        val ids = file.readLines().map { (Json.parseToJsonElement(it) as JsonObject)["id"].toString().trim('"').toInt() }
+        assertEquals((ids.first()..70).toList(), ids)
+        assertTrue(ids.first() > 1)
+        assertEquals(LogWrite.FAILED, log.append(entry("bad", "x".repeat(33000)), today))
+        val blocked = DiagnosticLog(folder.newFile("not-a-directory"))
+        assertEquals(LogWrite.FAILED, blocked.append(entry("test"), today))
+    }
+
+    @Test
     fun partialReceiptKeepsRejectedAndConcurrentAppend() {
         listOf("one", "two", "three").forEach { log.append(entry(it), today) }
         log.upload {

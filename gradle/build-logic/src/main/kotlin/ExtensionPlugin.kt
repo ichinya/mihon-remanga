@@ -76,7 +76,7 @@ class ExtensionPlugin : Plugin<Project> {
 
             signingConfigs {
                 create("release") {
-                    storeFile = rootProject.file("signingkey.jks")
+                    storeFile = providers.environmentVariable("REMANGA_KEYSTORE").orNull?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
                     storePassword = providers.environmentVariable("KEY_STORE_PASSWORD").orNull
                     keyAlias = providers.environmentVariable("ALIAS").orNull
                     keyPassword = providers.environmentVariable("KEY_PASSWORD").orNull
@@ -85,11 +85,7 @@ class ExtensionPlugin : Plugin<Project> {
 
             buildTypes {
                 named("release") {
-                    signingConfig = if (rootProject.file("signingkey.jks").exists()) {
-                        signingConfigs.getByName("release")
-                    } else {
-                        signingConfigs.getByName("debug")
-                    }
+                    signingConfig = signingConfigs.getByName("release")
                     isMinifyEnabled = true
                     proguardFiles(rootProject.file("common/proguard-rules.pro"))
                     @Suppress("UnstableApiUsage")
@@ -175,7 +171,7 @@ class ExtensionPlugin : Plugin<Project> {
         }
 
         val signingConfig = extensions.getByType(ApplicationExtension::class.java).signingConfigs
-            .getByName(if (rootProject.file("signingkey.jks").exists()) "release" else "debug")
+            .getByName("release")
 
         androidComponents {
             val bootClasspath = sdkComponents.bootClasspath

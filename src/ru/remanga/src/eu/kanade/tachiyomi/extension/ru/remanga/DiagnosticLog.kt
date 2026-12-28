@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -16,23 +17,75 @@ import java.time.LocalDate
 @Serializable
 internal class LogReceipt(val accepted: List<String>, val duplicates: List<String>)
 
-internal class DiagnosticLog(private val dir: File) {
-    private fun files() = dir.listFiles { file -> file.extension == "jsonl" } ?: throw IOException("Не удалось прочитать папку логов.")
+internal enum class LogWrite { SAVED, ROTATED, FAILED }
 
-    @Synchronized
-    fun append(entry: JsonObject, today: LocalDate = LocalDate.now()) {
-        val oldest = today.minusDays(6)
-        files().forEach { file ->
-            val day = runCatching { LocalDate.parse(file.nameWithoutExtension) }.getOrNull()
-            if (day != null && day < oldest) file.delete()
+internal class DiagnosticLog(private val dir: File, private val legacyDir: File? = null) {
+    private var migrated = false
+
+    private fun files(): List<File> {
+        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw IOException("Не удалось создать папку логов.")
+        if (!migrated && legacyDir != null) {
+            // Never split or delete mixed files in the host's shared logs directory.
+            legacyDir.listFiles()?.filter { it.isJournal() }?.forEach { old ->
+                val target = dir.resolve(old.name)
+                if (!target.exists() && old.length() in 1..MAX_FILE_BYTES.toLong()) {
+                    try {
+                        val lines = old.readLines()
+                        if (lines.isNotEmpty() && lines.all(::isLegacyEntry)) Files.move(old.toPath(), target.toPath())
+                    } catch (_: IOException) {
+                        // An inaccessible legacy file must not block new diagnostics.
+                    }
+                }
+            }
+            migrated = true
         }
-        val file = dir.resolve("$today.jsonl")
-        val bytes = (entry.toString() + "\n").toByteArray()
-        if (file.length() + bytes.size <= MAX_FILE_BYTES) file.appendBytes(bytes)
+        return dir.listFiles()?.filter { it.isJournal() } ?: throw IOException("Не удалось прочитать папку логов.")
+    }
+
+    private fun File.isJournal() = isFile && !Files.isSymbolicLink(toPath()) && extension == "jsonl" &&
+        runCatching { LocalDate.parse(nameWithoutExtension) }.isSuccess
+
+    private fun isLegacyEntry(line: String): Boolean {
+        val entry = parse(line) ?: return false
+        fun field(key: String) = (entry[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        return field("ver")?.startsWith("remanga-v") == true && field("source") in setOf("remanga", "exmanga") &&
+            field("level") in setOf("INFO", "ERROR") && !field("id").isNullOrBlank() &&
+            (entry["ts"] as? JsonPrimitive)?.longOrNull != null && field("msg") != null
     }
 
     @Synchronized
-    fun clear() = files().forEach { it.delete() }
+    fun append(entry: JsonObject, today: LocalDate = LocalDate.now()): LogWrite = try {
+        val oldest = today.minusDays(6)
+        files().filter { LocalDate.parse(it.nameWithoutExtension) < oldest }.forEach { it.delete() }
+        val file = dir.resolve("$today.jsonl")
+        val bytes = (entry.toString() + "\n").toByteArray()
+        when {
+            bytes.size > MAX_LINE_BYTES || Files.isSymbolicLink(file.toPath()) -> LogWrite.FAILED
+            file.length() + bytes.size <= MAX_FILE_BYTES -> {
+                file.appendBytes(bytes)
+                LogWrite.SAVED
+            }
+            else -> {
+                // Leave headroom so a burst of errors does not rewrite the file on every append.
+                val previous = file.readBytes()
+                val start = previous.indexOfNewlineAfter(previous.size - MAX_FILE_BYTES * 3 / 4)
+                replace(file, previous.copyOfRange(start, previous.size) + bytes)
+                LogWrite.ROTATED
+            }
+        }
+    } catch (_: IOException) {
+        LogWrite.FAILED
+    } catch (_: SecurityException) {
+        LogWrite.FAILED
+    }
+
+    private fun ByteArray.indexOfNewlineAfter(offset: Int): Int {
+        for (i in offset.coerceAtLeast(0) until size) if (this[i] == '\n'.code.toByte()) return i + 1
+        return size
+    }
+
+    @Synchronized
+    fun clear(): Boolean = files().map { it.delete() }.all { it }
 
     @Synchronized
     fun recentText(format: (JsonObject) -> String): String {
@@ -106,9 +159,13 @@ internal class DiagnosticLog(private val dir: File) {
             if (!file.delete()) throw IOException("Не удалось обновить журнал.")
             return
         }
-        val temp = File.createTempFile("upload-", ".tmp", dir)
+        replace(file, updated.toByteArray())
+    }
+
+    private fun replace(file: File, bytes: ByteArray) {
+        val temp = File.createTempFile("journal-", ".tmp", dir)
         try {
-            temp.writeText(updated)
+            temp.writeBytes(bytes)
             Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
         } finally {
             temp.delete()

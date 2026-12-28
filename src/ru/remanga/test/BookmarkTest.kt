@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.ru.remanga
 
 import eu.kanade.tachiyomi.source.model.Filter
+import eu.kanade.tachiyomi.source.model.FilterList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.Cookie
@@ -89,12 +90,32 @@ class BookmarkTest {
         mode.state = 0
         assertTrue(request(1).queryParameterNames.none { it.endsWith("bookmarks") })
         mode.clear()
-        assertTrue(filters.none { it is Filter.Group<*> })
+        assertTrue(mode.folderGroup.state.isEmpty())
+    }
+
+    @Test
+    fun coldFilterCopySeesSelectionsAndAccountChanges() = runBlocking {
+        val copy = FilterList(buildList {
+            addAll(filterList(null))
+            add(Filter.Separator())
+            add(Filter.Header("Reset"))
+        })
+        val mode = copy.filterIsInstance<BookmarkFilter>().single()
+        val group = copy.filterIsInstance<Filter.Group<*>>().single()
+        mode.selection(1, 1) { listOf(BookmarkFolder(3, "A"), BookmarkFolder(4, "B")) }
+        val boxes = group.state.filterIsInstance<Filter.CheckBox>()
+        assertEquals(listOf("A", "B"), boxes.map { it.name })
+        boxes.last().state = true
+        assertEquals(listOf(4L), mode.selection(1, 2) { error("reloaded") })
+        mode.selection(2, 1) { listOf(BookmarkFolder(5, "C")) }
+        assertEquals("C", (group.state.single() as Filter.CheckBox).name)
+        mode.clear()
+        assertTrue(group.state.isEmpty())
     }
 
     @Test
     fun newAccountDoesNotReusePreviousFoldersOrContinuePreviousPage() {
-        val filter = BookmarkFilter {}
+        val filter = BookmarkFilter()
         runBlocking { filter.selection(1, 1) { listOf(BookmarkFolder(3, "Old")) } }
         assertThrows(IOException::class.java) { runBlocking { filter.selection(2, 2) { error("must restart") } } }
         assertThrows(IOException::class.java) { runBlocking { filter.selection(2, 1) { emptyList() } } }

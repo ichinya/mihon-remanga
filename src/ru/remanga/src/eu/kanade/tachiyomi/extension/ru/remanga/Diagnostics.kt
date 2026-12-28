@@ -51,7 +51,7 @@ internal object Diagnostics {
     @Volatile
     var autoUploadEnabled = false
 
-    private val log by lazy { DiagnosticLog(logsDir()) }
+    private val log by lazy { DiagnosticLog(logsDir(), legacyLogsDir()) }
     private val logClient by lazy { OkHttpClient() }
     private val uploading = java.util.concurrent.atomic.AtomicBoolean()
 
@@ -61,10 +61,12 @@ internal object Diagnostics {
 
     private val tsFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
-    fun logsDir(): File = File(
+    fun logsDir(): File = legacyLogsDir().resolve("remanga")
+
+    private fun legacyLogsDir(): File = File(
         applicationContext.getExternalFilesDir(null) ?: applicationContext.filesDir,
         "logs",
-    ).apply { mkdirs() }
+    )
 
     @Synchronized
     fun deviceId(): String {
@@ -84,15 +86,16 @@ internal object Diagnostics {
     // ============================== запись ==============================
 
     fun error(msg: String, source: String? = null, manga: String? = null, chapter: String? = null) {
-        write("ERROR", msg, source, manga, chapter)
+        val safeMessage = signedUrlParameter.replace(msg) { "${it.groupValues[1]}<redacted>" }
+        val result = runCatching { write("ERROR", safeMessage, source, manga, chapter) }.getOrDefault(LogWrite.FAILED)
         synchronized(lock) {
-            saveLastSummary(msg, source, manga, chapter)
-            showToast()
-            if (autoUploadEnabled) uploadAsync()
+            saveLastSummary(safeMessage, source, manga, chapter)
+            showToast(result)
+            if (result != LogWrite.FAILED && autoUploadEnabled) uploadAsync()
         }
     }
 
-    private fun write(level: String, msg: String, source: String?, manga: String?, chapter: String?) {
+    private fun write(level: String, msg: String, source: String?, manga: String?, chapter: String?): LogWrite {
         val version = selfVersion()
         // The deployed log viewer only displays msg. Keep the version visible in older viewers too.
         val versionLine = "\nВерсия при ошибке: $version"
@@ -104,10 +107,9 @@ internal object Diagnostics {
             put("manga", (manga ?: "").take(150))
             put("chapter", (chapter ?: "").take(150))
             put("ver", version)
-            val safeMessage = signedUrlParameter.replace(msg) { "${it.groupValues[1]}<redacted>" }
-            put("msg", safeMessage.take(MAX_MSG_LEN - versionLine.length) + versionLine)
+            put("msg", msg.take(MAX_MSG_LEN - versionLine.length) + versionLine)
         }
-        runCatching { log.append(entry) }
+        return log.append(entry)
     }
 
     private fun saveLastSummary(msg: String, source: String?, manga: String?, chapter: String?) {
@@ -152,15 +154,14 @@ internal object Diagnostics {
         }
     }.ifEmpty { "Лог пуст — записей нет." }
 
-    fun clear() {
-        runCatching {
-            log.clear()
-            applicationContext.getSharedPreferences("remanga_diagnostics", 0)
-                .edit()
-                .remove("last_error_summary")
-                .apply()
-        }
-    }
+    fun clear(): Boolean = runCatching {
+        if (!log.clear()) return false
+        applicationContext.getSharedPreferences("remanga_diagnostics", 0)
+            .edit()
+            .remove("last_error_summary")
+            .apply()
+        true
+    }.getOrDefault(false)
 
     // ============================== отправка ==============================
 
@@ -240,7 +241,7 @@ internal object Diagnostics {
         error(msg, if (chapter == null) source else "exmanga", chapter?.dir ?: context?.manga, chapter?.name ?: context?.chapter)
     }
 
-    private fun showToast() {
+    private fun showToast(result: LogWrite) {
         val now = System.currentTimeMillis()
         if (now - lastToastAt < TOAST_INTERVAL_MS) return
         lastToastAt = now
@@ -248,7 +249,11 @@ internal object Diagnostics {
             runCatching {
                 Toast.makeText(
                     applicationContext,
-                    "Remanga: ошибка сохранена в лог (настройки источника → Диагностика)",
+                    when (result) {
+                        LogWrite.SAVED -> "Remanga: ошибка сохранена в лог (настройки источника → Диагностика)"
+                        LogWrite.ROTATED -> "Remanga: ошибка сохранена. Из-за лимита удалены старые записи за сегодня."
+                        LogWrite.FAILED -> "Remanga: не удалось записать ошибку в журнал."
+                    },
                     Toast.LENGTH_LONG,
                 ).show()
             }

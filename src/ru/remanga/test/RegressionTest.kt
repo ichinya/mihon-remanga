@@ -8,10 +8,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.addSingleton
+import java.io.IOException
 
 class RegressionTest {
     @Test
@@ -33,10 +35,42 @@ class RegressionTest {
 
     @Test
     fun exactIdWinsAndAmbiguousChapterNumberIsIgnored() {
-        val index = ExChapterIndex(listOf(ExChapterDto(1, 2, "3"), ExChapterDto(2, 2, "3"), ExChapterDto(7, 4, "5")))
-        assertEquals(2L, index.match(2, 2, "3")?.id)
-        assertNull(index.match(3, 2, "3"))
-        assertEquals(7L, index.match(3, 4, "5")?.id)
+        val first = ChapterItemDto(2, 2, "3")
+        val ambiguous = ChapterItemDto(3, 2, "3")
+        val unique = ChapterItemDto(4, 4, "5")
+        val index = ExChapterIndex(
+            listOf(ExChapterDto(1, 2, "3"), ExChapterDto(2, 2, "3"), ExChapterDto(7, 4, "5")),
+            listOf(first, ambiguous, unique),
+        )
+        assertEquals(2L, first.match(index)?.id)
+        assertNull(ambiguous.match(index))
+        assertEquals(7L, unique.match(index)?.id)
+    }
+
+    @Test
+    fun chapterIdentitySurvivesHistoryOutageAndTranslationsNeverShareAFallback() {
+        val a = ChapterItemDto(101, 2, "7", isPaid = true)
+        val b = ChapterItemDto(202, 2, "7", isPaid = true)
+        val originals = listOf(b, a)
+        val history = listOf(ExChapterDto(101, 2, "7"))
+        val index = ExChapterIndex(history, originals)
+        assertNull(b.match(index))
+        assertEquals(101L, a.match(index)?.id)
+        assertNull(a.match(ExChapterIndex(emptyList(), originals)))
+        assertEquals(listOf("/manga/900ch202", "/manga/900ch101"), originals.map { it.chapterUrl(900) })
+        assertNull(b.match(ExChapterIndex(history, listOf(b, ChapterItemDto(101, 1, "1")))))
+        assertNull(b.match(ExChapterIndex(history + ExChapterDto(5, 2, "7"), listOf(b))))
+        assertNull(ChapterItemDto(101, isBought = true).match(index))
+        assertNull(ChapterItemDto(101, isPaid = false).match(index))
+    }
+
+    @Test
+    fun rejectIncompleteDetailsButAcceptATitleWithoutChapters() {
+        for (payload in listOf("{}", """{"id":900}""", """{"id":900,"main_name":" "}""", """{"main_name":"A"}""")) {
+            assertThrows(IOException::class.java) { Json.decodeFromString<TitleContentDto>(payload).validated() }
+        }
+        val title = Json.decodeFromString<TitleContentDto>("""{"id":900,"main_name":"A","branches":[]}""")
+        assertTrue(title.validated().branches.isEmpty())
     }
 
     @Test
@@ -128,7 +162,7 @@ class RegressionTest {
             "categories":[{"name":"Спорт","id":12}]}""",
         )
         val filters = filterList(options)
-        fun group(i: Int = 0) = filters.filterIsInstance<Filter.Group<*>>()[i]
+        fun group(i: Int = 0) = filters.filterIsInstance<Filter.Group<*>>().filter { it.state.firstOrNull() is Filter.TriState }[i]
         fun tags(i: Int = 0) = group(i).state.filterIsInstance<Filter.TriState>()
         fun query() = "https://example.org".toHttpUrl().newBuilder().apply { addCatalogFilters(filters) }.build()
         assertEquals(listOf("Арт", "Боевик", "Юмор"), tags().map { it.name })

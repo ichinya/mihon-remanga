@@ -12,3 +12,7 @@ gen
 generated-src/
 .kotlin
 *.jks
+*.p12
+*.pfx
+*.keystore
+*.dpapi

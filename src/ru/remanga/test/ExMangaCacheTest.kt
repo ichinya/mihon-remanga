@@ -185,6 +185,34 @@ class ExMangaCacheTest {
     }
 
     @Test(timeout = 10000)
+    fun corruptPageIsReplacedWithoutDownloadingItsNeighbours() = runBlocking {
+        val links = listOf(first, second)
+        val pages = load(links)
+        read(pages.last())
+        val dir = folder.root.listFiles()!!.single()
+        val bad = dir.resolve("1")
+        bad.writeText("broken")
+        assertFalse(cache.isAvailable(pages.last()))
+        assertFalse(bad.exists())
+        assertTrue(cache.isAvailable(pages.first()))
+        assertEquals("0002.png", read(load(links).last()))
+        assertEquals(listOf(first, second, second), calls)
+    }
+
+    @Test(timeout = 10000)
+    fun brokenLegacyArchiveCannotBlockRedownload() = runBlocking {
+        val page = load(listOf(first)).single()
+        val dir = folder.root.listFiles()!!.single()
+        dir.resolve("0").delete()
+        val archive = folder.newFile("${dir.name}.zip")
+        archive.writeText("broken")
+        assertFalse(cache.isAvailable(page))
+        assertFalse(archive.exists())
+        assertEquals("0001.webp", read(load(listOf(first)).single()))
+        assertEquals(listOf(first, first), calls)
+    }
+
+    @Test(timeout = 10000)
     fun previousVersionsZipIsReadableWithoutNetwork() {
         val key = "a".repeat(64)
         val owner = okio.ByteString.of(*account.toByteArray()).sha256().hex()

@@ -50,22 +50,24 @@ internal fun bookmarkSession(cookies: List<Cookie>): BookmarkSession? {
 
 private class Folder(val id: Long, name: String) : Filter.CheckBox(name)
 
-private class FolderGroup(folders: List<Folder>) : Filter.Group<Folder>("Списки закладок (по умолчанию все)", folders)
+private class FolderGroup : Filter.Group<Folder>("Списки закладок (по умолчанию все)", emptyList())
 
-internal class BookmarkFilter(private val showFolders: (Filter<*>) -> Unit) :
+internal class BookmarkFilter :
     Filter.Select<String>(
         "Закладки ReManga",
         arrayOf("Все тайтлы", "Только мои закладки", "Скрыть мои закладки"),
     ) {
     val active: Boolean get() = state != 0
     private var owner: Long? = null
-    private var folders = emptyList<Folder>()
+
+    // KeiSource copies the outer list when the catalog form is unavailable.
+    private val group = FolderGroup()
+    val folderGroup: Filter.Group<*> get() = group
 
     fun clear() {
         if (owner == null) return
         owner = null
-        folders = emptyList()
-        showFolders(hint())
+        group.state = emptyList()
     }
 
     suspend fun selection(userId: Long, page: Int, load: suspend () -> List<BookmarkFolder>): List<Long> {
@@ -74,10 +76,10 @@ internal class BookmarkFilter(private val showFolders: (Filter<*>) -> Unit) :
             if (page > 1) throw IOException("Аккаунт ReManga изменился. Примените фильтры заново.")
             val lists = load().distinctBy { it.id }.map { Folder(it.id, it.name) }
             if (lists.isEmpty()) throw IOException("В аккаунте ReManga нет списков закладок.")
-            folders = lists
+            group.state = lists
             owner = userId
-            showFolders(FolderGroup(lists))
         }
+        val folders = group.state
         return folders.filter { it.state }.ifEmpty { folders }.map { it.id }
     }
 
