@@ -258,40 +258,16 @@ abstract class ReManga :
     }
 
     private suspend fun searchMovedTitle(id: Long?, name: String, oldDir: String?): Pair<String, TitleContentDto>? {
-        val slug = oldDir?.replaceFirst(DIR_DATE, "")
-        val slugQuery = slug.orEmpty().replace(SLUG_SEPARATOR, " ").trim()
-        val candidate = if (name.isBlank() && !slug.isNullOrBlank() && oldDir != slug) findTitle(slug, name.ifBlank { oldDir.orEmpty() }) else null
-        if (id != null && candidate?.id == id && slug != null) {
-            preferences.edit().putString("legacy_title_dir_$id", slug).apply()
-            return slug to candidate
-        }
-        val searchName = candidate?.displayName ?: name
-        var pagesLeft = MAX_RECOVERY_PAGES
-        for (query in listOf(searchName.trim(), slugQuery).filter { it.isNotBlank() }.distinctBy { it.lowercase() }) {
-            var page = 1
-            do {
-                if (pagesLeft-- == 0) return null
-                val results = searchTitles(page, query, name.ifBlank { oldDir.orEmpty() })
-                val match = if (id != null) {
-                    results.results.firstOrNull { it.id == id && it.dir.isNotBlank() && it.dir != oldDir }
-                } else {
-                    // ReManga adds, changes or removes a <dd.MM.yyyy> prefix. Names alone can match other editions.
-                    if (results.hasNextPage()) break
-                    val candidates = results.results.filter { it.dir.replaceFirst(DIR_DATE, "") == slug }.distinctBy { it.dir to it.id }
-                    if (candidates.size > 1) return null
-                    candidates.singleOrNull()?.takeIf { it.dir != oldDir && (it.id ?: 0L) > 0 }
-                }
-                if (match != null) {
-                    val title = if (match.dir == slug && candidate != null) candidate else findTitle(match.dir, name.ifBlank { oldDir.orEmpty() })
-                    if (title != null && title.id == match.id) {
-                        preferences.edit().putString("legacy_title_dir_${title.id}", match.dir).apply()
-                        return match.dir to title
-                    }
-                }
-                page++
-            } while (results.results.isNotEmpty() && page <= (results.meta?.totalPages ?: 0))
-        }
-        return null
+        val context = name.ifBlank { oldDir.orEmpty() }
+        val (dir, title) = recoverTitle(
+            id,
+            name,
+            oldDir,
+            find = { findTitle(it, context) },
+            search = { page, query -> searchTitles(page, query, context) },
+        ) ?: return null
+        preferences.edit().putString("legacy_title_dir_${title.id}", dir).apply()
+        return dir to title
     }
 
     /** Remembers distinct titles touched in this installation (usage analytics). */
@@ -1093,12 +1069,9 @@ abstract class ReManga :
     private fun chapterApiUrl(chapterId: String): String = "$API_URL/v2/titles/chapters/$chapterId/"
 
     private companion object {
-        const val MAX_RECOVERY_PAGES = 5
-        val SLUG_SEPARATOR = Regex("[-_]+")
         val CHAPTER_ID = Regex("""ch(\d+)$""")
         const val MISSING_TITLE = "ReManga не нашла тайтл по сохранённому адресу. Поищите его по названию. Если найдёте новую карточку, перенесите прогресс через миграцию в Mihon."
         val SAVED_CHAPTER = Regex("""/manga/(\d+)ch\d+""")
-        val DIR_DATE = Regex("""^<\d{2}\.\d{2}\.\d{4}>""")
         const val API_URL = "https://api.remanga.org/api"
         const val PAGE_SIZE = 30
         const val CHAPTERS_PER_PAGE = 100
