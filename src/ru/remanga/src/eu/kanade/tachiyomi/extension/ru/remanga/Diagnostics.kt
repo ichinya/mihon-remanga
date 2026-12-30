@@ -37,7 +37,7 @@ import java.util.UUID
 /**
  * Structured diagnostics log: JSONL files, one per day (`logs/2026-11-03.jsonl`,
  * one entry object per line). Entry fields: id, ts, level (INFO|ERROR), source
- * (remanga|exmanga|…), manga, chapter, ver, msg.
+ * (remanga|exmanga|…), manga, chapter, ver, reader, readerVer, msg.
  * Only accepted or previously stored IDs are removed from the local log.
  */
 internal object Diagnostics {
@@ -76,7 +76,11 @@ internal object Diagnostics {
         }
     }
 
-    private fun deviceName(): String = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE}"
+    private val reader by lazy { ReaderInfo.current() }
+
+    private fun deviceName(): String = reader.deviceName {
+        "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE}"
+    }
 
     /** The host app's PackageInfo is Mihon's, not ours; read the version baked at build time. */
     fun selfVersion(): String = "remanga-v" + runCatching {
@@ -98,7 +102,10 @@ internal object Diagnostics {
     private fun write(level: String, msg: String, source: String?, manga: String?, chapter: String?): LogWrite {
         val version = selfVersion()
         // The deployed log viewer only displays msg. Keep the version visible in older viewers too.
-        val versionLine = "\nВерсия при ошибке: $version"
+        val versionLine = buildString {
+            append("\nВерсия при ошибке: ").append(version)
+            if (reader.label.isNotEmpty()) append("\nЧиталка: ").append(reader.label)
+        }
         val entry = buildJsonObject {
             put("id", UUID.randomUUID().toString())
             put("ts", System.currentTimeMillis())
@@ -107,6 +114,8 @@ internal object Diagnostics {
             put("manga", (manga ?: "").take(150))
             put("chapter", (chapter ?: "").take(150))
             put("ver", version)
+            put("reader", reader.name)
+            put("readerVer", reader.version)
             put("msg", msg.take(MAX_MSG_LEN - versionLine.length) + versionLine)
         }
         return log.append(entry)
@@ -181,6 +190,8 @@ internal object Diagnostics {
                 .addQueryParameter("device", deviceId())
                 .addQueryParameter("model", deviceName())
                 .addQueryParameter("ver", selfVersion())
+                .addQueryParameter("reader", reader.name)
+                .addQueryParameter("readerVer", reader.version)
                 .build()
             return log.upload { bytes ->
                 val request = Request.Builder().url(url)
@@ -208,6 +219,8 @@ internal object Diagnostics {
                     .add("device", deviceId())
                     .add("model", deviceName())
                     .add("ver", selfVersion())
+                    .add("reader", reader.name)
+                    .add("readerVer", reader.version)
                     .add("mangas", mangas.toString())
                     .add("chapters", chapters.toString())
                     .build()
