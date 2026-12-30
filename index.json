@@ -2,10 +2,10 @@
   {
     "name": "Tachiyomi: Remanga",
     "pkg": "eu.kanade.tachiyomi.extension.ru.remanga",
-    "apk": "tachiyomi-ru.remanga-v1.6.238.apk",
+    "apk": "tachiyomi-ru.remanga-v1.6.241.apk",
     "lang": "ru",
-    "code": 106238,
-    "version": "1.6.238",
+    "code": 106241,
+    "version": "1.6.241",
     "nsfw": 1,
     "sources": [
       {
