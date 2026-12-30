@@ -34,6 +34,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Set up Protobuf compiler
+        run: bash .github/scripts/setup_protoc.sh
       - name: Check release policy, formatting, unit tests and release lint
         run: |
           python -B -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -42,7 +44,7 @@ jobs:
           git diff --exit-code
       - name: Package unsigned release without production keys
         run: |
-          ./gradlew -PremangaUnsignedApk=true :src:ru:remanga:packageRelease :src:ru:remanga:generateSourceInfo
+          ./gradlew -PremangaUnsignedApk=true :src:ru:remanga:packageRelease :src:ru:remanga:createReleaseExtensionJar :src:ru:remanga:generateSourceInfo
           git diff --exit-code
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
@@ -52,6 +54,7 @@ jobs:
           retention-days: 1
           path: |
             src/ru/remanga/build/outputs/apk/release/*.apk
+            src/ru/remanga/build/intermediates/extension_jar/release/unsigned.jar
             src/ru/remanga/build/keiyoushi-source-info.json
 
   transition:
@@ -80,7 +83,7 @@ jobs:
           fi
           git fetch origin repo --depth 1
           git worktree add --detach publish FETCH_HEAD
-      - name: Sign transition APK with the pinned lineage
+      - name: Sign transition APK with the pinned lineage and Suwayomi JAR with the current key
         env:
           REMANGA_LEGACY_KEYSTORE_BASE64: ${{ secrets.REMANGA_LEGACY_KEYSTORE_BASE64 }}
           REMANGA_LEGACY_KEYSTORE_PASSWORD: ${{ secrets.REMANGA_LEGACY_KEYSTORE_PASSWORD }}
@@ -89,11 +92,14 @@ jobs:
         run: |
           umask 077
           python -B .github/scripts/rotation.py
-      - name: Verify APK, certificate and Mihon index
+      - name: Set up Protobuf compiler
+        run: bash .github/scripts/setup_protoc.sh
+      - name: Verify APK, JAR and store indexes
         run: |
+          set -euo pipefail
           python -B .github/scripts/prepare_release.py publish
-          git -C publish diff --exit-code -- repo.json
-          sha256sum Remanga.apk
+          git -C publish diff --exit-code HEAD -- repo.json
+          sha256sum Remanga.apk src/ru/remanga/build/outputs/jar/release/*.jar
 
       - name: Publish verified artifacts
         if: inputs.publish
@@ -104,10 +110,10 @@ jobs:
           gh auth setup-git
           git -C publish config user.name "github-actions[bot]"
           git -C publish config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C publish add -- apk icon index.json index.min.json
+          git -C publish add -- apk jar icon index.json index.min.json index.pb index.pages.pb
           git -C publish commit -m "Remanga v$version"
           gh release create "v$version" --target "$GITHUB_SHA" \
             --title "Remanga v$version" \
-            --notes "Промежуточная версия $version, код $code. Обновите Remanga через Mihon, не удаляя расширение. Отпечаток репозитория пока сохранён. SHA-256 APK — $(sha256sum Remanga.apk | cut -d' ' -f1)." \
-            "$apk" Remanga.apk
+            --notes "Промежуточная версия $version, код $code. Обновите Remanga через Mihon, не удаляя расширение. Для Suwayomi используйте каталог index.pb. Отпечаток репозитория пока сохранён. SHA-256 APK — $(sha256sum Remanga.apk | cut -d' ' -f1). SHA-256 JAR — $(sha256sum "$jar" | cut -d' ' -f1)." \
+            "$apk" Remanga.apk "$jar"
           git -C publish push origin HEAD:repo

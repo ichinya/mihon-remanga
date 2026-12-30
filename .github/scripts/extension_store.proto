@@ -1,0 +1,51 @@
+// Subset used by Remanga. Keep field numbers aligned with Mihon's NetworkExtensionStore.
+// https://github.com/mihonapp/mihon/blob/main/data/src/main/java/mihon/data/extension/model/NetworkExtensionStore.kt
+syntax = "proto3";
+
+message ExtensionStore {
+  string name = 1;
+  string badge_label = 2;
+  string signing_key = 3;
+  Contact contact = 4;
+  ExtensionList extension_list = 101;
+}
+
+message Contact {
+  string website = 1;
+}
+
+message ExtensionList {
+  repeated Extension extensions = 1;
+}
+
+message Extension {
+  string name = 1;
+  string package_name = 2;
+  Resources resources = 3;
+  string extension_lib = 4;
+  int64 version_code = 5;
+  string version_name = 6;
+  ContentWarning content_warning = 7;
+  repeated Source sources = 8;
+}
+
+message Resources {
+  string apk_url = 1;
+  string icon_url = 2;
+  // Suwayomi can load a JVM extension directly, without converting DEX back to bytecode.
+  string jar_url = 501;
+}
+
+enum ContentWarning {
+  UNSPECIFIED = 0;
+  SAFE = 1;
+  MIXED = 2;
+  NSFW = 3;
+}
+
+message Source {
+  int64 id = 1;
+  string name = 2;
+  string language = 3;
+  string home_url = 4;
+}

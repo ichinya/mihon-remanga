@@ -18,11 +18,13 @@ GitHub Actions проверяет изменения автоматически.
 https://raw.githubusercontent.com/ichinya/mihon-remanga/repo/index.min.json
 ```
 
-Запасная ссылка (GitHub Pages), если raw-адрес не открывается:
+Копия JSON-каталога на GitHub Pages:
 
 ```
 https://ichinya.github.io/mihon-remanga/index.min.json
 ```
+
+Если вы уже подключили каталог в Mihon или Tachiyomi, оставьте прежний адрес. Обновления APK продолжат приходить через него.
 
 **Вариант 2 — вручную:** скачать APK и открыть его на телефоне.
 
@@ -32,6 +34,29 @@ https://ichinya.github.io/mihon-remanga/index.min.json
 - APK с версией в имени (для истории):
   `https://github.com/ichinya/mihon-remanga/releases/latest/download/tachiyomi-ru.remanga-v1.6.N.apk`
   (точное имя — в описании последнего релиза)
+
+### Suwayomi
+
+Для [Suwayomi Server](https://github.com/Suwayomi/Suwayomi-Server/releases/latest) используйте каталог `index.pb`. Через него Suwayomi загружает готовый JAR, а Mihon получает APK. Установка и обновление проверены локально в Suwayomi Server 2.4.2373. Публичные ссылки заработают после первого выпуска с поддержкой JAR.
+
+1. В настройках WebUI откройте **Extension stores** и нажмите **Add**.
+2. Вставьте адрес каталога и подтвердите добавление.
+
+   ```text
+   https://raw.githubusercontent.com/ichinya/mihon-remanga/repo/index.pb
+   ```
+
+3. В списке расширений найдите **Remanga** с языком **ru** и нажмите **Install**. Если расширение уже установлено, проверьте наличие обновлений.
+
+Если вы уже подключили в Suwayomi каталог Remanga через `index.min.json`, замените его в **Extension stores** на `index.pb`, чтобы получать готовый JAR. Обычное обновление списка сохранит прежний формат.
+
+Для **ExManga** откройте настройки источника Remanga, включите «Читать платные главы через ExManga» и укажите email и пароль существующего аккаунта. Затем обновите список глав в карточке манги. В Suwayomi вход выполняется автоматически при обновлении. У глав, которые сервис вернул в списке, появится пометка `exmanga`.
+
+Если сервер не может подключиться к `raw.githubusercontent.com`, используйте запасной каталог. Он загружает JAR, APK и значок с GitHub Pages. Эта ссылка подходит и для версий Mihon с поддержкой Extension Store.
+
+```text
+https://ichinya.github.io/mihon-remanga/index.pages.pb
+```
 
 ## Переход со старого сертификата
 
@@ -53,13 +78,14 @@ https://ichinya.github.io/mihon-remanga/index.min.json
 
 ## Версионирование
 
-Номер `1.6.N` складывается из базы в [build.gradle.kts](src/ru/remanga/build.gradle.kts) и номера запуска GitHub Actions. [Workflow](.github/workflows/build.yml) проверяет форматирование, тесты, lint и собирает неподписанный APK. Push в `main` и pull request не публикуют релиз.
+Номер `1.6.N` складывается из базы в [build.gradle.kts](src/ru/remanga/build.gradle.kts) и номера запуска GitHub Actions. [Workflow](.github/workflows/build.yml) проверяет форматирование, запускает тесты и lint, затем собирает неподписанные APK и JAR. Push в `main` и pull request не публикуют релиз.
 
 ### Настройка выпуска для сопровождающих
 
 1. Для подписи используется окружение GitHub Actions `release` с доступом из `main`. Прежний ключ хранится в `REMANGA_LEGACY_KEYSTORE_BASE64` и `REMANGA_LEGACY_KEYSTORE_PASSWORD`. Для нового предусмотрены `REMANGA_KEYSTORE_BASE64` и `REMANGA_KEYSTORE_PASSWORD`. Формат контейнеров — PKCS12, alias — `remanga`. Храните независимую резервную копию ключей и паролей вне Git.
 2. Запустите **Build and publish → Run workflow** для `main`. По умолчанию выполняется пробная подпись и проверка без публикации. Для промежуточного выпуска включите `publish`. Закрытые ключи доступны только шагу подписи. Файл `.github/remanga.lineage` содержит публичные сертификаты и доказательство преемственности.
-3. Выпуск требует существующей ветки `repo`. Сценарий проверяет подписи для разных SDK, историю сертификатов, ID источника, имя пакета и возрастание версии. В релиз загружаются два одинаковых APK, затем обновляется индекс. В переходных выпусках `repo.json` сохраняется без изменений. Переключение отпечатка требует отдельной проверки активных установок за 14 суток.
+3. Выпуск требует существующей ветки `repo`. Сценарий проверяет подписи, историю сертификатов APK, ID источника, имя пакета и возрастание версии. В релиз входят APK с номером версии, его копия `Remanga.apk` для постоянной ссылки и JAR для Suwayomi. В ветке `repo` одним коммитом обновляются оба пакета, значок, `index.json`, `index.min.json`, `index.pb` и `index.pages.pb`. Файл `repo.json` остаётся без изменений. При `"index_v2": null` оба формата работают параллельно без автоматического перехода с JSON на Protobuf. Прежний отпечаток репозитория сохраняется в обоих форматах. Переключение отпечатка требует отдельной проверки активных установок за 14 суток.
+4. Для локальной проверки индексов добавьте в `PATH` [protoc](https://github.com/protocolbuffers/protobuf/releases/tag/v37.1), `keytool` и `jarsigner` из JDK 17. Запустите из корня проекта `python -B -m unittest discover -s .github/scripts -p "test_*.py"`. Тест JAR создаёт временный ключ. В CI компилятор Protobuf устанавливается автоматически с проверкой SHA-256.
 
 ## Структура
 
@@ -83,7 +109,7 @@ https://ichinya.github.io/mihon-remanga/index.min.json
 Debug APK появится в `src/ru/remanga/build/outputs/apk/debug/`. Используйте отдельное тестовое устройство или эмулятор. Для сборки неподписанного release задайте `REMANGA_BUILD_NUMBER` и выполните команды ниже. Подпись с ротацией выполняет [отдельный сценарий](.github/scripts/rotation.py) с Android Build Tools 36.0.0.
 
 ```bash
-./gradlew -PremangaUnsignedApk=true :src:ru:remanga:packageRelease :src:ru:remanga:generateSourceInfo
+./gradlew -PremangaUnsignedApk=true :src:ru:remanga:packageRelease :src:ru:remanga:createReleaseExtensionJar :src:ru:remanga:generateSourceInfo
 python -B -m unittest discover -s .github/scripts -p 'test_*.py'
 ```
 

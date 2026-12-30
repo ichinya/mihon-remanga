@@ -1,4 +1,4 @@
-"""Sign the transition APK outside Gradle and validate the two Android SDK ranges."""
+"""Sign the transition APK and Suwayomi JAR outside Gradle."""
 import base64
 import hashlib
 import os
@@ -13,6 +13,8 @@ LINEAGE = Path(__file__).resolve().parents[1] / "remanga.lineage"
 LINEAGE_SHA256 = "ce290e8e9159de5df7a2a63b9d82d9be8dc948077c96674915392d34a3f42ed5"
 MODULE = Path("src/ru/remanga")
 APK_DIR = MODULE / "build/outputs/apk/release"
+UNSIGNED_JAR = MODULE / "build/intermediates/extension_jar/release/unsigned.jar"
+JAR_DIR = MODULE / "build/outputs/jar/release"
 
 
 def require(ok, message):
@@ -62,6 +64,16 @@ def verify_signatures(apk):
     check_lineage(apksigner("lineage", "--in", apk, "--print-certs"))
 
 
+def sign_jar(unsigned, output, keystore):
+    # JARs have no Android signing lineage. Use only the current, private signing key.
+    options = ["-keystore", keystore, "-storetype", "PKCS12", "-storepass:env", "REMANGA_KEYSTORE_PASSWORD"]
+    certificate = subprocess.check_output(["keytool", "-exportcert", *options, "-alias", "remanga"])
+    require(hashlib.sha256(certificate).hexdigest() == CURRENT, "Unexpected JAR signing certificate")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["jarsigner", *options, "-signedjar", output, unsigned, "remanga"], check=True)
+    subprocess.run(["jarsigner", "-verify", "-strict", *options, output, "remanga"], check=True)
+
+
 def sign():
     require(hashlib.sha256(LINEAGE.read_bytes()).hexdigest() == LINEAGE_SHA256, "Unexpected signing lineage")
     check_lineage(apksigner("lineage", "--in", LINEAGE, "--print-certs"))
@@ -73,15 +85,16 @@ def sign():
             require(os.environ.get(password), "Missing " + password)
             path = Path(folder) / (prefix + ".p12")
             path.write_bytes(base64.b64decode(os.environ.pop(prefix + "_BASE64"), validate=True))
-            return ["--ks", path, "--ks-key-alias", "remanga", "--ks-pass", "env:" + password,
-                    "--key-pass", "env:" + password]
+            return path, ["--ks", path, "--ks-key-alias", "remanga", "--ks-pass", "env:" + password,
+                          "--key-pass", "env:" + password]
 
-        old = signer("REMANGA_LEGACY_KEYSTORE")
-        new = signer("REMANGA_KEYSTORE")
+        _, old = signer("REMANGA_LEGACY_KEYSTORE")
+        current_store, new = signer("REMANGA_KEYSTORE")
         signed = Path(folder) / "signed.apk"
         apksigner("sign", "--out", signed, *old, "--next-signer", *new, "--lineage", LINEAGE,
                   "--rotation-min-sdk-version", "33", "--v4-signing-enabled", "false", apk)
         verify_signatures(signed)
+        sign_jar(UNSIGNED_JAR, JAR_DIR / apk.with_suffix(".jar").name, current_store)
         apk.write_bytes(signed.read_bytes())
 
 

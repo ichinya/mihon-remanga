@@ -355,7 +355,7 @@ abstract class ReManga :
         EditTextPreference(screen.context).apply {
             key = EX_EMAIL_PREF
             title = "ExManga: email аккаунта"
-            summary = "Укажите email и пароль, затем нажмите «Войти в ExManga»"
+            summary = "Укажите email и пароль, затем обновите список глав для автоматического входа"
             setDefaultValue("")
             setOnPreferenceChangeListener { _, newValue ->
                 if (newValue !is String) return@setOnPreferenceChangeListener false
@@ -386,18 +386,20 @@ abstract class ReManga :
             summary = if (preferences.getString(EX_TOKEN_PREF, null).isNullOrBlank()) LOGIN_HINT else "Сеанс сохранён. Нажмите, чтобы войти заново",
         ) { loginFromSettings(screen.context, it) }
 
-        EditTextPreference(screen.context).apply {
-            key = EX_NAME_PREF
-            title = "ExManga: имя для регистрации"
-            summary = "До 12 символов — только если аккаунта ещё нет"
-            setDefaultValue("")
-        }.also(screen::addPreference)
+        if (loginButton != null) {
+            EditTextPreference(screen.context).apply {
+                key = EX_NAME_PREF
+                title = "ExManga: имя для регистрации"
+                summary = "До 12 символов — только если аккаунта ещё нет"
+                setDefaultValue("")
+            }.also(screen::addPreference)
 
-        screen.actionPreference(
-            key = "exmanga_register",
-            title = "Зарегистрироваться в ExManga",
-            summary = "Создать аккаунт по указанным имени, email и паролю и войти в него",
-        ) { registerExAccount(screen.context, it, loginButton) }
+            screen.actionPreference(
+                key = "exmanga_register",
+                title = "Зарегистрироваться в ExManga",
+                summary = "Создать аккаунт по указанным имени, email и паролю и войти в него",
+            ) { registerExAccount(screen.context, it, loginButton) }
+        }
 
         SwitchPreferenceCompat(screen.context).apply {
             key = AUTO_UPLOAD_PREF
@@ -410,23 +412,23 @@ abstract class ReManga :
             }
         }.also(screen::addPreference)
 
-        addDiagnosticsPreferences(screen)
+        if (loginButton != null) addDiagnosticsPreferences(screen)
     }
 
-    // The keiyoushi stubs only expose DialogPreference subclasses with a Context ctor, and tapping
-    // any of them opens its dialog (crashing if the row has no key). Plain Preference — no dialog,
-    // pure click handling — is only present in the app at runtime, so build it reflectively.
+    // Mihon provides the constructor at runtime. Suwayomi can construct Preference, but
+    // its click listener is a stub. Skip action rows there and keep the editable settings.
     private fun PreferenceScreen.actionPreference(key: String, title: String, summary: String, action: (Preference) -> Unit): Preference? {
         val preference = runCatching {
-            Preference::class.java.getConstructor(Context::class.java).newInstance(context) as Preference
+            val row = Preference::class.java.getConstructor(Context::class.java).newInstance(context) as Preference
+            row.setOnPreferenceClickListener {
+                action(row)
+                true
+            }
+            row
         }.getOrNull() ?: return null
         preference.key = key
         preference.title = title
         preference.summary = summary
-        preference.setOnPreferenceClickListener {
-            action(preference)
-            true
-        }
         addPreference(preference)
         return preference
     }
