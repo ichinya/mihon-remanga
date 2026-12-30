@@ -117,3 +117,9 @@ jobs:
             --notes "Промежуточная версия $version, код $code. Обновите Remanga через Mihon, не удаляя расширение. Для Suwayomi используйте каталог index.pb. Отпечаток репозитория пока сохранён. SHA-256 APK — $(sha256sum Remanga.apk | cut -d' ' -f1). SHA-256 JAR — $(sha256sum "$jar" | cut -d' ' -f1)." \
             "$apk" Remanga.apk "$jar"
           git -C publish push origin HEAD:repo
+
+      - name: Keep the current and previous stable releases
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B .github/scripts/prune_releases.py publish --apply

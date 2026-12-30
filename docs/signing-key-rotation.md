@@ -1,6 +1,6 @@
 # План смены ключа ReManga
 
-Исходная версия для проверки — [1.6.232](https://github.com/ichinya/mihon-remanga/releases/tag/v1.6.232). Текущий выпуск указан на [странице релизов](https://github.com/ichinya/mihon-remanga/releases/latest).
+Исходная версия для проверки — [APK 1.6.232](https://raw.githubusercontent.com/ichinya/mihon-remanga/repo/apk/tachiyomi-ru.remanga-v1.6.232.apk). Текущий выпуск указан на [странице релизов](https://github.com/ichinya/mihon-remanga/releases/latest).
 
 **Цель — обновить активные установки через Mihon без удаления расширения.** Отпечаток в `repo.json` меняем только после проверки последних подключений за 14 суток. До этого сохраняем прежний отпечаток.
 
