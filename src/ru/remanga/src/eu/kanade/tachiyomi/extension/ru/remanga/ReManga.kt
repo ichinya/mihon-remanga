@@ -89,6 +89,7 @@ abstract class ReManga :
     private val exChapterLoader by lazy { ExMangaChapterLoader(exPageCache::isAvailable) }
     private class MissingTitle(val name: String, val id: Long?, val until: Long)
     private val missingTitles = LruCache<String, MissingTitle>(128)
+    private val titleLocks = KeyedMutex<String>()
     private val exLoginLock = Mutex()
     private val exAccountRevision = AtomicLong()
     private var lastRejectedLogin: RejectedLogin? = null
@@ -249,21 +250,30 @@ abstract class ReManga :
 
     private suspend fun resolveLegacyTitle(id: Long, name: String): Pair<String, TitleContentDto>? {
         val prefKey = "legacy_title_dir_$id"
-        knownDir(id)?.let { dir ->
+        val mapped = knownDir(id)
+        mapped?.let { dir ->
             val title = findTitle(dir, name)
             if (title?.id == id) return dir to title
             preferences.edit().remove(prefKey).apply()
         }
-        return searchMovedTitle(id, name, null)
+        return searchMovedTitle(id, name, null, mapped)
     }
 
-    private suspend fun searchMovedTitle(id: Long?, name: String, oldDir: String?): Pair<String, TitleContentDto>? {
+    private suspend fun searchMovedTitle(
+        id: Long?,
+        name: String,
+        oldDir: String?,
+        rejectedDir: String?,
+        onMiss: (TitleMiss) -> Unit = {},
+    ): Pair<String, TitleContentDto>? {
         val context = name.ifBlank { oldDir.orEmpty() }
         val (dir, title) = recoverTitle(
             id,
             name,
             oldDir,
             find = { findTitle(it, context) },
+            onMiss = onMiss,
+            rejectedDir = rejectedDir,
             search = { page, query -> searchTitles(page, query, context) },
         ) ?: return null
         preferences.edit().putString("legacy_title_dir_${title.id}", dir).apply()
@@ -306,7 +316,7 @@ abstract class ReManga :
         SwitchPreferenceCompat(screen.context).apply {
             key = SHOW_FREE_DATE_PREF
             title = "Показывать дату бесплатного доступа"
-            summary = "Указывать в названии главы, когда её можно будет читать бесплатно"
+            summary = "Указывать дату в названии ещё недоступных глав с пометкой ⏳"
             setDefaultValue(true)
         }.also(screen::addPreference)
 
@@ -629,11 +639,26 @@ abstract class ReManga :
         if (title.id > 0 && knownDir(title.id) != dir) preferences.edit().putString("legacy_title_dir_${title.id}", dir).apply()
         trackManga(dir)
         val updatedManga = if (fetchDetails) title.toSManga(manga, siteUrl, showRating, preferEnglish) else manga
-        val updatedChapters = if (fetchChapters) fetchChapters(title) else chapters
+        val updatedChapters = if (fetchChapters) fetchChapters(title, chapters) else chapters
         return SMangaUpdate(updatedManga, updatedChapters)
     }
 
-    private suspend fun resolveStoredTitle(key: String, name: String, chapters: List<SChapter>, lookup: Boolean = false): Pair<String, TitleContentDto>? {
+    private suspend fun resolveStoredTitle(
+        key: String,
+        name: String,
+        chapters: List<SChapter>,
+        lookup: Boolean = false,
+    ): Pair<String, TitleContentDto>? = titleLocks.withLock(key) {
+        val result = lookupStoredTitle(key, name, chapters, lookup)
+        if (result != null) {
+            missingTitles.remove(key)
+            val reportKey = "missing_report_$key"
+            if (preferences.contains(reportKey)) preferences.edit().remove(reportKey).apply()
+        }
+        result
+    }
+
+    private suspend fun lookupStoredTitle(key: String, name: String, chapters: List<SChapter>, lookup: Boolean): Pair<String, TitleContentDto>? {
         val idKey = "title_id_$key"
         val rememberedId = preferences.getLong(idKey, 0L).takeIf { it > 0 }
         val id = rememberedId ?: chapters.asSequence()
@@ -654,11 +679,12 @@ abstract class ReManga :
             if (title.id > 0 && rememberedId != title.id) preferences.edit().putLong(idKey, title.id).apply()
             return key to title
         }
-        val resolved = searchMovedTitle(id, name, key)
+        var reason = TitleMiss.NO_RESULTS
+        val resolved = searchMovedTitle(id, name, key, mapped) { reason = it }
         if (resolved == null) {
             if (lookup) return null
             if (title != null) throw IOException("По этому адресу теперь другой тайтл. Найдите исходный тайтл по названию и воспользуйтесь миграцией в Mihon.")
-            throw missingTitle(key, name, id)
+            throw missingTitle(key, name, id, reason)
         }
         preferences.edit().putLong(idKey, resolved.second.id).apply()
         return resolved
@@ -666,23 +692,29 @@ abstract class ReManga :
 
     private fun recentMiss(dir: String): MissingTitle? = missingTitles.get(dir)?.takeIf { it.until > SystemClock.elapsedRealtime() }
 
-    private fun missingTitle(dir: String, name: String, id: Long?): IOException {
-        val report = recentMiss(dir) == null
+    private fun missingTitle(dir: String, name: String, id: Long?, reason: TitleMiss): IOException {
         missingTitles.put(dir, MissingTitle(name, id, SystemClock.elapsedRealtime() + 60_000))
-        if (report) {
-            Diagnostics.error("GET ${titleApiUrl(dir)} → HTTP 404. Тайтл не найден.", source = "remanga", manga = name.ifBlank { dir }, chapter = "")
+        // A scheduled library update may restart the reader. Throttle only the report, not recovery.
+        val reportKey = "missing_report_$dir"
+        val now = System.currentTimeMillis()
+        if (shouldReportMissingTitle(preferences.getLong(reportKey, 0L), now)) {
+            preferences.edit().putLong(reportKey, now).apply()
+            val identity = if (id == null) "Без сохранённого ID." else "Есть сохранённый ID."
+            Diagnostics.error(
+                "GET ${titleApiUrl(dir)} → HTTP 404. Тайтл не найден. ${reason.note} $identity",
+                source = "remanga",
+                manga = name.ifBlank { dir },
+                chapter = "",
+            )
         }
         return IOException(MISSING_TITLE)
     }
 
-    private suspend fun findTitle(dir: String, name: String): TitleContentDto? {
-        if (recentMiss(dir) != null) return null
-        return apiGet(titleApiUrl(dir), allowNotFound = true, context = TitleContext(name.ifBlank { dir })).use { response ->
-            if (response.code == 404) {
-                null
-            } else {
-                response.parseAs<TitleContentDto>().validated()
-            }
+    private suspend fun findTitle(dir: String, name: String): TitleContentDto? = apiGet(titleApiUrl(dir), allowNotFound = true, context = TitleContext(name.ifBlank { dir })).use { response ->
+        if (response.code == 404) {
+            null
+        } else {
+            response.parseAs<TitleContentDto>().validated()
         }
     }
 
@@ -710,7 +742,7 @@ abstract class ReManga :
             knownDir(id)
         } else {
             key?.let {
-                knownDir(preferences.getLong("title_id_$it", 0L)) ?: it.takeIf { dir -> recentMiss(dir) == null }
+                (knownDir(preferences.getLong("title_id_$it", 0L)) ?: it).takeIf { dir -> recentMiss(dir) == null }
             }
         }
         val url = siteUrl.newBuilder()
@@ -743,12 +775,14 @@ abstract class ReManga :
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         preferences.edit().putInt(STAT_CHAPTERS_PREF, preferences.getInt(STAT_CHAPTERS_PREF, 0) + 1).apply()
-        if (chapter.scanlator == "exmanga") {
-            val exId = siteUrl.resolve(chapter.url)?.queryParameter("id")
-                ?: chapterChapterId(chapter.url)?.let { id ->
-                    preferences.getLong("ex_for_$id", id.toLong()).toString()
-                }
-            if (exId != null) return fetchExPages(exId, chapter.name)
+        if (useExManga) {
+            val exId = chapter.exMangaId {
+                siteUrl.resolve(chapter.url)?.queryParameter("id")?.toLongOrNull()
+                    ?: chapterChapterId(chapter.url)?.toLongOrNull()?.let { id ->
+                        preferences.getLong("ex_for_$id", id)
+                    }
+            }
+            if (exId != null) return fetchExPages(exId.toString(), chapter.name)
         }
         // url formats: "/manga/{titleId}ch{chapterId}" (ours + old extension) or "/titles/{dir}?chapter={id}"
         val chapterId = if ("?" in chapter.url) {
@@ -952,7 +986,7 @@ abstract class ReManga :
         context = title?.let { TitleContext(it) },
     ).parseAs<SearchDto>()
 
-    private suspend fun fetchChapters(title: TitleContentDto): List<SChapter> {
+    private suspend fun fetchChapters(title: TitleContentDto, previous: List<SChapter>): List<SChapter> {
         val exDomain = if (useExManga && title.id != 0L) exMangaDomain else null
         val exChapters = if (exDomain != null) {
             // The history endpoint requires an ExManga account; log in with the stored
@@ -981,6 +1015,7 @@ abstract class ReManga :
             }
         }
         val index = ExChapterIndex(exChapters, originals.values.map { it.first })
+        val previousByUrl = previous.associateBy { it.url }
         val editor = preferences.edit()
         val includeLocked = showLocked
         val freeDate = showFreeDate
@@ -991,9 +1026,8 @@ abstract class ReManga :
                 val exId = match.id
                 if (preferences.getLong("ex_title_$exId", 0) != title.id) editor.putLong("ex_title_$exId", title.id)
                 if (preferences.getLong("ex_web_chapter_$exId", exId) != item.id) editor.putLong("ex_web_chapter_$exId", item.id)
-                if (preferences.getLong("ex_for_${item.id}", item.id) != exId) editor.putLong("ex_for_${item.id}", exId)
             }
-            item.toSChapter(title.id, freeDate, publisher, match)
+            item.populateChapter(SChapter.create(), title.id, freeDate, publisher, match, previousByUrl)
         }
         editor.apply()
         return chapters

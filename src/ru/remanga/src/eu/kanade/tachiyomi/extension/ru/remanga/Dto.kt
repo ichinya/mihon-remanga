@@ -11,8 +11,10 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
 import org.jsoup.Jsoup
 import java.io.IOException
@@ -205,33 +207,52 @@ class ChapterItemDto(
 
     internal fun match(index: ExChapterIndex): ExChapterDto? = if (isPaid == false || isBought) null else index.match(this)
 
-    internal fun toSChapter(
+    internal fun populateChapter(
+        target: SChapter,
         titleId: Long,
         showFreeDate: Boolean,
         branchPublisher: String?,
         exMatch: ExChapterDto?,
-    ): SChapter = SChapter.create().apply {
-        val chapterTitle = buildString {
+        previousByUrl: Map<String, SChapter>,
+    ): SChapter = target.apply {
+        url = chapterUrl(titleId)
+        val previous = previousByUrl[url]
+        // Mihon builds the download path from scanlator, name and URL. Keep pre-upgrade
+        // ExManga filenames (including an optional date) even after ReManga unlocks the chapter.
+        val legacy = previous?.takeIf { it.scanlator == LEGACY_EX_SCANLATOR }
+        val showLock = isLocked && exMatch == null && (previous == null || previous.name.startsWith(NO_EX_ICON))
+        name = legacy?.name ?: buildString {
+            if (showLock) append(NO_EX_ICON)
             if (tome != null) {
                 append("Том ").append(tome).append(". ")
             }
             append("Глава ").append(chapter ?: id.toString())
             this@ChapterItemDto.name?.takeIf { it.isNotEmpty() }?.let { append(" ").append(it) }
-            if (showFreeDate && isLocked) {
+            if (showFreeDate && showLock) {
                 formatFreeDate(pubDate)?.let { append(" (бесплатно с ").append(it).append(")") }
             }
         }
-        name = if (isLocked && exMatch == null) "$NO_EX_ICON$chapterTitle" else chapterTitle
+        scanlator = legacy?.scanlator ?: publishers.firstOrNull()?.name ?: branchPublisher
         chapter_number = chapter?.toFloatOrNull()?.takeIf { it.isFinite() } ?: -1f
-        scanlator = if (exMatch != null) {
-            "exmanga"
-        } else {
-            publishers.firstOrNull()?.name ?: branchPublisher
-        }
-        // Mihon uses this key across changes of provider and temporary history failures.
-        url = chapterUrl(titleId)
         date_upload = parseChapterDate(uploadDate)
+        // Zero explicitly selects ReManga for chapters still carrying the old label.
+        if (exMatch != null || scanlator == LEGACY_EX_SCANLATOR) {
+            memo = buildJsonObject { put(EX_CHAPTER_ID, exMatch?.id ?: 0L) }
+        }
     }
+}
+
+private const val LEGACY_EX_SCANLATOR = "exmanga"
+private const val EX_CHAPTER_ID = "remanga.exChapterId"
+
+internal fun SChapter.exMangaId(legacyId: () -> Long?): Long? {
+    val stored = memo[EX_CHAPTER_ID]
+    val id = when {
+        stored != null -> (stored as? JsonPrimitive)?.longOrNull
+        scanlator == LEGACY_EX_SCANLATOR -> legacyId()
+        else -> null
+    }
+    return id?.takeIf { it > 0 }
 }
 
 // ExManga mirrors the paid chapters of remanga titles; it keys history by the
