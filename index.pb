@@ -3,4 +3,4 @@
 https://remanga.orgª´
 ±
 Remanga(eu.kanade.tachiyomi.extension.ru.remanga¹
-bhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/apk/tachiyomi-ru.remanga-v1.6.241.apknhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/icon/eu.kanade.tachiyomi.extension.ru.remanga.pngªbhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/jar/tachiyomi-ru.remanga-v1.6.241.jar"1.6(¾21.6.2418B,øœ¶Õâ¸Õ|Remangaru"https://remanga.org
+bhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/apk/tachiyomi-ru.remanga-v1.6.243.apknhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/icon/eu.kanade.tachiyomi.extension.ru.remanga.pngªbhttps://raw.githubusercontent.com/ichinya/mihon-remanga/repo/jar/tachiyomi-ru.remanga-v1.6.243.jar"1.6(ƒ¾21.6.2438B,øœ¶Õâ¸Õ|Remangaru"https://remanga.org
